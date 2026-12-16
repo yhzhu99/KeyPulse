@@ -38,11 +38,15 @@ func TestPopoverView(t *testing.T) {
 		Store:      s,
 		Permission: func() bool { return true },
 	}
-	tt := ui.NewTester(popover.View, 340, 390)
-	for _, text := range []string{"KeyPulse", "物理击键", "键盘估算字数", "Voxt 语音", "快捷键", "打开完整面板", "暂停/恢复", "同步", "退出"} {
+	tt := ui.NewTester(popover.View, 340, 430)
+	for _, text := range []string{"KeyPulse", "物理击键", "键盘估算字数", "Voxt 语音", "快捷键", "打开完整面板", "暂停/恢复", "同步 Voxt", "退出"} {
 		if !tt.HasText(text) {
 			t.Fatalf("popover is missing %q: %v", text, tt.Texts())
 		}
+	}
+	exit, ok := tt.Find("退出")
+	if !ok || exit.Y+exit.H > 430 {
+		t.Fatalf("permission popover exit button is clipped: %+v", exit)
 	}
 }
 

@@ -38,6 +38,20 @@ func TestIMEEstimatorCancelsOnShortcutTimeoutAndUnicode(t *testing.T) {
 	}
 }
 
+func TestIMEEstimatorDoesNotCountEmptyChineseCommits(t *testing.T) {
+	estimator := NewIMEEstimator()
+	at := time.Unix(200, 0)
+	for _, key := range []string{" ", "回车", "Enter"} {
+		if got := estimator.Estimate(IMEInput{Key: key, IME: true, At: at}); got != 0 {
+			t.Fatalf("empty commit %q estimated as %d", key, got)
+		}
+		at = at.Add(10 * time.Millisecond)
+	}
+	if got := estimator.Estimate(IMEInput{Key: "1", IME: true, At: at}); got != 1 {
+		t.Fatalf("digit selection estimated as %d", got)
+	}
+}
+
 func TestEstimateDoesNotCountModifiedShortcutAsCharacters(t *testing.T) {
 	for _, event := range []KeyEvent{
 		{Printable: true, Cmd: true},

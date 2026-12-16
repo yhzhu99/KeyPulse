@@ -71,13 +71,12 @@ func (estimator *IMEEstimator) Estimate(input IMEInput) int {
 		estimator.Reset()
 		return count
 	}
-	if isIMECommitKey(key) {
-		count := 1
+	if isIMECommitKey(input.Key) {
+		count := 0
 		if estimator.pendingLetters > 0 {
 			count = (estimator.pendingLetters + 1) / 2
-			if count < 1 {
-				count = 1
-			}
+		} else if isIMEDigit(input.Key) {
+			count = 1
 		}
 		estimator.Reset()
 		return count
@@ -93,8 +92,9 @@ func isASCIIIMELetter(key string) bool {
 }
 
 func isIMECommitKey(key string) bool {
-	if key == "" || key == "空格" || key == "回车" || key == "Enter" {
-		return true
-	}
+	return key == " " || key == "空格" || key == "回车" || key == "Enter" || isIMEDigit(key)
+}
+
+func isIMEDigit(key string) bool {
 	return len(key) == 1 && key[0] >= '0' && key[0] <= '9'
 }

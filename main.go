@@ -289,7 +289,7 @@ func (application *runtimeApp) togglePopover() {
 		Placement: mygo.PlacementBottom,
 		Gap:       4,
 		Width:     340,
-		Height:    390,
+		Height:    430,
 		Focusable: true,
 		Shadow:    true,
 		Popover:   true,
