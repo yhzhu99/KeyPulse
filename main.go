@@ -78,14 +78,14 @@ func (sink eventSink) PermissionRequired(required bool) {
 }
 
 func (sink eventSink) Keyboard(event collector.KeyEvent) {
-	if sink.dashboard.Paused || event.Secure {
+	if sink.dashboard.Paused || sink.dashboard.IsPaused() || event.Secure {
 		return
 	}
 	_ = sink.statistics.AddKeyboard(time.Now(), event.App, event.Estimated+collector.Estimate(event))
 }
 
 func (sink eventSink) Shortcut(event collector.ShortcutEvent) {
-	if sink.dashboard.Paused || event.Secure {
+	if sink.dashboard.Paused || sink.dashboard.IsPaused() || event.Secure {
 		return
 	}
 	if event.Secure {
@@ -127,7 +127,7 @@ func (application *runtimeApp) ready() {
 	})
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "打开面板", Click: func(*mygo.MenuItem, *mygo.Window) { application.window.Show() }},
-		{Label: "暂停/恢复统计", Click: func(*mygo.MenuItem, *mygo.Window) { application.dashboard.Paused = !application.dashboard.Paused }},
+		{Label: "暂停/恢复统计", Click: func(*mygo.MenuItem, *mygo.Window) { application.dashboard.SetPaused(!application.dashboard.IsPaused()) }},
 		{Label: "立即同步 Voxt", Click: func(*mygo.MenuItem, *mygo.Window) { application.syncVoxt() }},
 		mygo.Separator(),
 		{Label: "退出 KeyPulse", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},

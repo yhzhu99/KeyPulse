@@ -20,6 +20,7 @@ type App struct {
 	SyncMessage     string
 	OpenPermissions func()
 	permissionState atomic.Bool
+	pausedState     atomic.Bool
 }
 
 func (app *App) SetPermissionRequired(required bool) {
@@ -28,6 +29,14 @@ func (app *App) SetPermissionRequired(required bool) {
 
 func (app *App) PermissionRequired() bool {
 	return app.permissionState.Load()
+}
+
+func (app *App) SetPaused(paused bool) {
+	app.pausedState.Store(paused)
+}
+
+func (app *App) IsPaused() bool {
+	return app.pausedState.Load()
 }
 
 func New(statistics *store.Store) *App {
@@ -57,7 +66,7 @@ func (app *App) View(c *ui.Context) {
 				})
 				ui.Spacer(c)
 				status := "监听中"
-				if app.Paused {
+				if app.Paused || app.pausedState.Load() {
 					status = "已暂停"
 				} else if app.Permission || app.permissionState.Load() {
 					status = "需输入监控权限"

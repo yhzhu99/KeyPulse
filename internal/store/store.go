@@ -44,6 +44,7 @@ type Snapshot struct {
 // Store is an in-memory aggregate with atomic, debounced JSON persistence.
 type Store struct {
 	mu         sync.RWMutex
+	persistMu  sync.Mutex
 	path       string
 	data       Snapshot
 	dirty      bool
@@ -116,6 +117,8 @@ func (s *Store) markDirtyLocked() {
 
 // Save explicitly persists the current aggregate, even when it is not dirty.
 func (s *Store) Save() error {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.RLock()
 	contents, err := json.MarshalIndent(s.data, "", "  ")
 	path := s.path
