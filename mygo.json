@@ -1,0 +1,12 @@
+{
+  "name": "KeyPulse",
+  "slug": "keypulse",
+  "identifier": "io.yhzhu99.keypulse",
+  "version": "0.1.0",
+  "icon": "resources/icon.png",
+  "macos": {
+    "infoPlist": {
+      "LSUIElement": true
+    }
+  }
+}

@@ -1,0 +1,135 @@
+//go:build darwin
+
+package voxt
+
+/*
+#cgo darwin LDFLAGS: -lsqlite3
+#include <sqlite3.h>
+#include <stdlib.h>
+
+extern void kpVoxtRow(char *id, long long created_at, char *app_name,
+                      char *result_text, char *raw_text, long long audio_ms);
+
+static int kp_voxt_callback(void *unused, int columns, char **values, char **names) {
+    (void)unused;
+    (void)names;
+    if (columns >= 6) {
+        kpVoxtRow(values[0], atoll(values[1]), values[2], values[3], values[4], atoll(values[5]));
+    }
+    return 0;
+}
+
+static int kp_voxt_sync(char *uri, char **error_message) {
+    sqlite3 *database = NULL;
+    int result = sqlite3_open_v2(uri, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
+    if (result != SQLITE_OK) {
+        *error_message = sqlite3_mprintf("%s", database == NULL ? "无法打开 Voxt 数据库" : sqlite3_errmsg(database));
+        if (database != NULL) sqlite3_close(database);
+        return result;
+    }
+    sqlite3_busy_timeout(database, 2000);
+    const char *query =
+        "SELECT COALESCE(id, ''), COALESCE(created_at, 0), "
+        "COALESCE(app_name, ''), COALESCE(result, ''), "
+        "COALESCE(raw_text, ''), COALESCE(audio_ms, 0) "
+        "FROM history WHERE COALESCE(status, '') = 'done' ORDER BY created_at ASC";
+    char *query_error = NULL;
+    result = sqlite3_exec(database, query, kp_voxt_callback, NULL, &query_error);
+    if (result != SQLITE_OK) {
+        *error_message = query_error == NULL ? sqlite3_mprintf("读取 Voxt 数据库失败") : query_error;
+    }
+    sqlite3_close(database);
+    return result;
+}
+*/
+import "C"
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"sync"
+	"time"
+	"unsafe"
+
+	"github.com/yhzhu99/KeyPulse/internal/store"
+)
+
+var voxtSyncState struct {
+	sync.Mutex
+	ctx    context.Context
+	store  *store.Store
+	result Result
+	err    error
+}
+
+func syncSQLite(ctx context.Context, path string, destination *store.Store) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	databaseURI := url.URL{Scheme: "file", Path: path}
+	query := databaseURI.Query()
+	query.Set("mode", "ro")
+	query.Set("_busy_timeout", "2000")
+	databaseURI.RawQuery = query.Encode()
+	uri := C.CString(databaseURI.String())
+	defer C.free(unsafe.Pointer(uri))
+
+	voxtSyncState.Lock()
+	voxtSyncState.ctx = ctx
+	voxtSyncState.store = destination
+	voxtSyncState.result = Result{}
+	voxtSyncState.err = nil
+	var cError *C.char
+	code := C.kp_voxt_sync(uri, &cError)
+	result := voxtSyncState.result
+	err := voxtSyncState.err
+	if code != 0 && err == nil && cError != nil {
+		err = errors.New(C.GoString(cError))
+	}
+	if cError != nil {
+		C.sqlite3_free(unsafe.Pointer(cError))
+	}
+	voxtSyncState.ctx = nil
+	voxtSyncState.store = nil
+	voxtSyncState.Unlock()
+	if code != 0 && err == nil {
+		err = errors.New("读取 Voxt 数据库失败")
+	}
+	if err == nil {
+		err = destination.Flush()
+	}
+	return result, err
+}
+
+//export kpVoxtRow
+func kpVoxtRow(id *C.char, createdAt C.longlong, appName *C.char, resultText *C.char, rawText *C.char, audioMS C.longlong) {
+	state := &voxtSyncState
+	if state.ctx == nil || state.store == nil {
+		return
+	}
+	if err := state.ctx.Err(); err != nil {
+		state.err = err
+		return
+	}
+	rowID := C.GoString(id)
+	if rowID == "" {
+		return
+	}
+	text := C.GoString(resultText)
+	if text == "" {
+		text = C.GoString(rawText)
+	}
+	characters := store.UnicodeCount(text)
+	added, err := state.store.AddVoice(rowID, time.UnixMilli(int64(createdAt)), C.GoString(appName), characters, int64(audioMS))
+	if err != nil {
+		state.err = err
+		return
+	}
+	state.result.Rows++
+	if added {
+		state.result.Added++
+		state.result.Characters += characters
+		state.result.AudioMS += int64(audioMS)
+	}
+}

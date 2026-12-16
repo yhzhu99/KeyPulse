@@ -1,0 +1,154 @@
+package uiapp
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/yhzhu99/KeyPulse/internal/store"
+)
+
+var heatRamps = map[string][]ui.Color{
+	"综合输入": {
+		ui.RGB(235, 237, 240),
+		ui.RGB(198, 228, 214),
+		ui.RGB(126, 201, 156),
+		ui.RGB(67, 160, 106),
+		ui.RGB(32, 112, 72),
+	},
+	"键盘击键": {
+		ui.RGB(235, 237, 240),
+		ui.RGB(198, 228, 214),
+		ui.RGB(126, 201, 156),
+		ui.RGB(67, 160, 106),
+		ui.RGB(32, 112, 72),
+	},
+	"Voxt 语音": {
+		ui.RGB(235, 237, 240),
+		ui.RGB(202, 204, 240),
+		ui.RGB(157, 161, 222),
+		ui.RGB(105, 110, 190),
+		ui.RGB(66, 70, 143),
+	},
+	"快捷键": {
+		ui.RGB(235, 237, 240),
+		ui.RGB(216, 203, 232),
+		ui.RGB(181, 153, 207),
+		ui.RGB(143, 111, 176),
+		ui.RGB(96, 65, 133),
+	},
+}
+
+func heatLevel(value int) int {
+	switch {
+	case value <= 0:
+		return 0
+	case value < 10:
+		return 1
+	case value < 40:
+		return 2
+	case value < 100:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func heatColor(metric string, level int) ui.Color {
+	ramp := heatRamps[metric]
+	if len(ramp) == 0 {
+		ramp = heatRamps["综合输入"]
+	}
+	if level < 0 {
+		level = 0
+	}
+	if level >= len(ramp) {
+		level = len(ramp) - 1
+	}
+	return ramp[level]
+}
+
+func metricValue(day store.DayStats, metric string) int {
+	switch metric {
+	case "键盘击键":
+		return day.Keyboard
+	case "Voxt 语音":
+		return day.Voice
+	case "快捷键":
+		return day.Shortcuts
+	default:
+		return day.Keyboard + day.Voice + day.Shortcuts
+	}
+}
+
+func mondayOfWeek(day time.Time) time.Time {
+	day = day.Local()
+	weekday := int(day.Weekday())
+	if weekday == 0 {
+		weekday = 7
+	}
+	return day.AddDate(0, 0, -(weekday - 1))
+}
+
+func weekdayName(day time.Time) string {
+	return [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}[day.Weekday()]
+}
+
+func heatmap(c *ui.Context, snapshot store.Snapshot, metric string, selected *string) {
+	end := mondayOfWeek(time.Now())
+	start := end.AddDate(0, 0, -51*7)
+	ui.Column(c).Gap(7).Children(func() {
+		ui.Row(c).Children(func() {
+			ui.Text(c, "过去一年").FontSize(14).Bold()
+			ui.Spacer(c)
+			ui.Text(c, "少 □□□□□ 多").FontSize(11).TextColor(palette.muted)
+		})
+		ui.Row(c).Gap(3).Children(func() {
+			ui.Text(c, "").Width(25)
+			for column := 0; column < 52; column++ {
+				month := start.AddDate(0, 0, column*7)
+				label := ""
+				if column == 0 || month.Month() != start.AddDate(0, 0, (column-1)*7).Month() {
+					label = fmt.Sprintf("%d月", int(month.Month()))
+				}
+				ui.Text(c, label).Width(11).FontSize(9).TextColor(palette.muted)
+			}
+		})
+		ui.Row(c).Gap(4).Children(func() {
+			ui.Column(c).Gap(3).Width(25).Children(func() {
+				for row := 0; row < 7; row++ {
+					label := ""
+					if row == 0 {
+						label = "周一"
+					} else if row == 2 {
+						label = "周三"
+					} else if row == 4 {
+						label = "周五"
+					}
+					ui.Text(c, label).Height(11).FontSize(9).TextColor(palette.muted)
+				}
+			})
+			ui.Column(c).Gap(3).Children(func() {
+				for row := 0; row < 7; row++ {
+					ui.Row(c).Gap(3).Children(func() {
+						for column := 0; column < 52; column++ {
+							day := start.AddDate(0, 0, column*7+row)
+							key := day.Format("2006-01-02")
+							stats := snapshot.Days[key]
+							value := metricValue(stats, metric)
+							button := ui.Button(c, "").Key(fmt.Sprintf("heat-%d-%d", row, column))
+							button = button.Width(11).Height(11).Radius(3).Background(heatColor(metric, heatLevel(value)))
+							button = button.Tooltip(fmt.Sprintf("%s（%s）· 击键 %d · Voxt %d 字（%d 秒）· 快捷键 %d 次", key, weekdayName(day), stats.Keyboard, stats.Voice, stats.AudioMS/1000, stats.Shortcuts))
+							if key == *selected {
+								button = button.Border(2, palette.ink)
+							}
+							if button.Clicked() {
+								*selected = key
+							}
+						}
+					})
+				}
+			})
+		})
+	})
+}

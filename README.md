@@ -1,0 +1,51 @@
+# KeyPulse
+
+KeyPulse 是一款原生 macOS 菜单栏统计工具，用于观察自己的输入节奏。它只保存按日期、小时、快捷键和前台应用聚合后的数字，不保存键入字符、单词或语音转写内容。
+
+## 功能
+
+- 物理击键数与键盘估算字数分开统计；安全输入开启时自动暂停采样。
+- 只读增量同步 VoxtNew 已完成记录，按记录 ID 去重，展示精确 Unicode 字数和音频时长。
+- GitHub 风格 52 × 7 年度热力图、当日 24 小时图、真实星期 × 小时矩阵、快捷键排行和分应用统计。
+- 原生菜单栏驻留、单实例锁、暂停/恢复统计和手动同步。
+- 输入监控权限未授予时仍可启动并展示 Voxt 历史数据，面板内提供系统设置入口。
+
+## 隐私
+
+KeyPulse 不记录原始键入字符、单词、剪贴板或 Voxt 文本。Voxt 同步只在内存中读取文本来计算非空白 Unicode 字数，随后立即丢弃文本；本地 JSON 只保存聚合数值和已同步记录 ID。输入监控使用只读事件监听，不拦截或修改任何按键。
+
+## 架构
+
+```text
+main.go                 单实例、菜单栏、窗口与后台同步
+internal/store          原子 JSON 聚合存储，内存累加、延迟落盘
+internal/collector      macOS CGEventTap 与其他平台空实现
+internal/voxt           VoxtNew SQLite 只读同步
+internal/uiapp          MyGo GPU 原生界面与图表
+scripts/gen-icon.go     无外部素材生成应用图标
+scripts/build-mac.sh    macOS 应用打包
+```
+
+## 构建
+
+需要 Go 1.27 或更新版本，以及 macOS 系统 SQLite。生成图标并构建 Apple Silicon 应用：
+
+```bash
+go run scripts/gen-icon.go
+bash scripts/build-mac.sh darwin/arm64
+open dist/darwin-arm64/KeyPulse.app
+```
+
+构建 Intel 版本时使用 `darwin/amd64`。应用包设置 `LSUIElement=true`，因此不会显示 Dock 图标。
+
+## 权限
+
+首次运行如果没有输入监控权限，KeyPulse 会显示平静的权限提示，并继续读取 Voxt 历史数据。点击提示中的系统设置按钮，在“隐私与安全性 → 输入监控”中允许 KeyPulse；程序会自动重试挂载监听。权限只用于读取按键事件，不会修改事件。
+
+## 开发验证
+
+```bash
+go vet ./...
+go test -v -race ./...
+bash scripts/build-mac.sh darwin/arm64
+```
