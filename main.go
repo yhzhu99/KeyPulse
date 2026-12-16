@@ -179,16 +179,18 @@ func (application *runtimeApp) ready() {
 	})
 	window.OnShow(func() { application.refresh(true) })
 	application.tray.OnClick(func() {
-		if window.IsVisible() {
+		if window.IsVisible() && window.IsFocused() {
 			window.Hide()
 		} else {
 			window.Show()
+			window.Focus()
 			application.refresh(true)
 		}
 	})
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "打开面板", Click: func(*mygo.MenuItem, *mygo.Window) {
 			window.Show()
+			window.Focus()
 			application.refresh(true)
 		}},
 		{Label: "暂停/恢复统计", Click: func(*mygo.MenuItem, *mygo.Window) {

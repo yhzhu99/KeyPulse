@@ -36,7 +36,7 @@ func TestHeadlessDashboard(t *testing.T) {
 	}
 	a := New(s)
 	tt := ui.NewTester(a.View, 960, 680)
-	if !tt.HasText("KeyPulse") || !tt.HasText("今日键盘") || !tt.HasText("过去一年") {
+	if !tt.HasText("KeyPulse") || !tt.HasText("今日键盘") || !tt.HasText("近一年") {
 		t.Fatalf("dashboard texts: %v", tt.Texts())
 	}
 	if e := tt.Click("Voxt 语音"); e != nil {
@@ -47,32 +47,52 @@ func TestHeadlessDashboard(t *testing.T) {
 	}
 }
 
-func TestHeatmapFitsWithinWindowAndSelectsToday(t *testing.T) {
+func TestHeatmapFitsWithinMinAndDefaultWindowAndSwitchesYear(t *testing.T) {
 	s, err := store.New(filepath.Join(t.TempDir(), "stats.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := New(s)
-	tt := ui.NewTester(a.View, 960, 680)
-	tt.Frame()
+	now := time.Now().Local()
+	today := now.Format("2006-01-02")
+	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+	_ = s.AddKeyboard(now, "Zed", 1)
 
-	today := time.Now().Local().Format("2006-01-02")
-	yesterday := time.Now().Local().AddDate(0, 0, -1).Format("2006-01-02")
+	for _, width := range []int{840, 960} {
+		a := New(s)
+		tt := ui.NewTester(a.View, width, 680)
+		tt.Frame()
 
-	r, ok := tt.Find(today)
-	if !ok {
-		t.Fatalf("today cell %s not found in heatmap", today)
-	}
-	if r.W > 16 || r.H > 16 {
-		t.Fatalf("heatmap cell unexpectedly bloated: %+v", r)
-	}
-	if r.X+r.W > 960 {
-		t.Fatalf("today cell %s overflows 960px window: %+v", today, r)
-	}
-	if err := tt.Click(yesterday); err != nil {
-		t.Fatalf("click yesterday %s: %v", yesterday, err)
-	}
-	if a.Selected != yesterday {
-		t.Fatalf("selected=%q want %q", a.Selected, yesterday)
+		r, ok := tt.Find(today)
+		if !ok {
+			t.Fatalf("width=%d: today cell %s not found in heatmap", width, today)
+		}
+		if r.W > 14 || r.H > 14 {
+			t.Fatalf("width=%d: heatmap cell unexpectedly bloated: %+v", width, r)
+		}
+		if r.X+r.W > float32(width)-18 {
+			t.Fatalf("width=%d: today cell %s overflows card edge: %+v", width, today, r)
+		}
+		if err := tt.Click(yesterday); err != nil {
+			t.Fatalf("width=%d: click yesterday %s: %v", width, yesterday, err)
+		}
+		if a.Selected != yesterday {
+			t.Fatalf("width=%d: selected=%q want %q", width, a.Selected, yesterday)
+		}
+		yearLabel := now.Format("2006")
+		if err := tt.Click(yearLabel); err != nil {
+			t.Fatalf("width=%d: click year %s: %v", width, yearLabel, err)
+		}
+		if a.Year != now.Year() {
+			t.Fatalf("width=%d: year=%d want %d", width, a.Year, now.Year())
+		}
+		// Full calendar year (53 weeks) must also fit cleanly without right-side overflow.
+		jan1 := time.Date(now.Year(), time.January, 1, 0, 0, 0, 0, time.Local).Format("2006-01-02")
+		if _, ok := tt.Find(jan1); !ok {
+			t.Fatalf("width=%d: jan1 %s not rendered in year view", width, jan1)
+		}
+		rTodayYear, ok := tt.Find(today)
+		if !ok || rTodayYear.X+rTodayYear.W > float32(width)-18 {
+			t.Fatalf("width=%d: year view today cell overflows: ok=%v rect=%+v", width, ok, rTodayYear)
+		}
 	}
 }

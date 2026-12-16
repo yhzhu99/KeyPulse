@@ -3,11 +3,93 @@
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <os/lock.h>
+#import <string.h>
 
 static CFMachPortRef kp_tap;
 static CFRunLoopSourceRef kp_source;
 static CFRunLoopRef kp_run_loop;
 static volatile bool kp_stopping;
+
+static os_unfair_lock kp_state_lock = OS_UNFAIR_LOCK_INIT;
+static bool kp_cached_ime = false;
+static char kp_cached_app[256] = "未知应用";
+static bool kp_observers_installed = false;
+static id kp_app_observer = nil;
+static id kp_ime_observer = nil;
+
+static void kp_refresh_ime_on_main(void) {
+    @autoreleasepool {
+        TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+        bool result = false;
+        if (source != NULL) {
+            CFStringRef identifier = TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
+            CFStringRef localized = TISGetInputSourceProperty(source, kTISPropertyLocalizedName);
+            char buffer[256] = {0};
+            CFStringRef candidate = identifier != NULL ? identifier : localized;
+            if (candidate != NULL && CFStringGetCString(candidate, buffer, sizeof(buffer), kCFStringEncodingUTF8)) {
+                NSString *value = [NSString stringWithUTF8String:buffer];
+                result = [value localizedCaseInsensitiveContainsString:@"rime"] ||
+                         [value localizedCaseInsensitiveContainsString:@"squirrel"] ||
+                         [value localizedCaseInsensitiveContainsString:@"pinyin"] ||
+                         [value localizedCaseInsensitiveContainsString:@"chinese"] ||
+                         [value localizedCaseInsensitiveContainsString:@"拼音"] ||
+                         [value localizedCaseInsensitiveContainsString:@"中文"];
+            }
+            if (!result && localized != NULL && CFStringGetCString(localized, buffer, sizeof(buffer), kCFStringEncodingUTF8)) {
+                NSString *value = [NSString stringWithUTF8String:buffer];
+                result = [value localizedCaseInsensitiveContainsString:@"拼音"] ||
+                         [value localizedCaseInsensitiveContainsString:@"中文"] ||
+                         [value localizedCaseInsensitiveContainsString:@"鼠须管"];
+            }
+            CFRelease(source);
+        }
+        os_unfair_lock_lock(&kp_state_lock);
+        kp_cached_ime = result;
+        os_unfair_lock_unlock(&kp_state_lock);
+    }
+}
+
+static void kp_refresh_app_on_main(NSRunningApplication *application) {
+    @autoreleasepool {
+        if (application == nil) {
+            application = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        }
+        NSString *name = application.localizedName ?: application.bundleIdentifier ?: @"未知应用";
+        const char *utf8 = name.UTF8String ?: "未知应用";
+        os_unfair_lock_lock(&kp_state_lock);
+        strlcpy(kp_cached_app, utf8, sizeof(kp_cached_app));
+        os_unfair_lock_unlock(&kp_state_lock);
+    }
+}
+
+static void kp_install_main_observers(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (kp_observers_installed) {
+            return;
+        }
+        kp_observers_installed = true;
+        kp_refresh_ime_on_main();
+        kp_refresh_app_on_main(nil);
+
+        kp_app_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+                        kp_refresh_app_on_main(app);
+                    }];
+
+        kp_ime_observer = [[NSDistributedNotificationCenter defaultCenter]
+            addObserverForName:(NSString *)kTISNotifySelectedKeyboardInputSourceChanged
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        kp_refresh_ime_on_main();
+                    }];
+    });
+}
 
 static const char *kp_key_name(CGKeyCode code) {
     static const char *names[128] = {
@@ -25,34 +107,16 @@ static const char *kp_key_name(CGKeyCode code) {
 }
 
 static bool kp_is_ime(void) {
-    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
-    if (source == NULL) return false;
-    CFStringRef identifier = TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
-    CFStringRef localized = TISGetInputSourceProperty(source, kTISPropertyLocalizedName);
-    char buffer[256] = {0};
-    bool result = false;
-    CFStringRef candidate = identifier != NULL ? identifier : localized;
-    if (candidate != NULL && CFStringGetCString(candidate, buffer, sizeof(buffer), kCFStringEncodingUTF8)) {
-        NSString *value = [NSString stringWithUTF8String:buffer];
-        result = [value localizedCaseInsensitiveContainsString:@"rime"] ||
-                 [value localizedCaseInsensitiveContainsString:@"pinyin"] ||
-                 [value localizedCaseInsensitiveContainsString:@"chinese"] ||
-                 [value localizedCaseInsensitiveContainsString:@"拼音"] ||
-                 [value localizedCaseInsensitiveContainsString:@"中文"];
-    }
-    if (!result && localized != NULL && CFStringGetCString(localized, buffer, sizeof(buffer), kCFStringEncodingUTF8)) {
-        NSString *value = [NSString stringWithUTF8String:buffer];
-        result = [value localizedCaseInsensitiveContainsString:@"拼音"] ||
-                 [value localizedCaseInsensitiveContainsString:@"中文"];
-    }
-    CFRelease(source);
-    return result;
+    os_unfair_lock_lock(&kp_state_lock);
+    bool value = kp_cached_ime;
+    os_unfair_lock_unlock(&kp_state_lock);
+    return value;
 }
 
-static const char *kp_frontmost_app(void) {
-    NSRunningApplication *application = [[NSWorkspace sharedWorkspace] frontmostApplication];
-    NSString *name = application.localizedName ?: application.bundleIdentifier ?: @"未知应用";
-    return strdup(name.UTF8String ?: "未知应用");
+static void kp_copy_frontmost_app(char *buffer, size_t size) {
+    os_unfair_lock_lock(&kp_state_lock);
+    strlcpy(buffer, kp_cached_app, size);
+    os_unfair_lock_unlock(&kp_state_lock);
 }
 
 static CGEventRef kp_event_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
@@ -81,9 +145,9 @@ static CGEventRef kp_event_callback(CGEventTapProxy proxy, CGEventType type, CGE
             }
             if (ime_estimate == 0 && ((key[0] >= '0' && key[0] <= '9') || strcmp(key, " ") == 0)) ime_estimate = 1;
         }
-        const char *app = kp_frontmost_app();
-        kpGoEvent(keycode, flags, 1, 0, ime ? 1 : 0, printable ? 1 : 0, ime_estimate, (char *)key, (char *)app);
-        free((void *)app);
+        char app[256];
+        kp_copy_frontmost_app(app, sizeof(app));
+        kpGoEvent(keycode, flags, 1, 0, ime ? 1 : 0, printable ? 1 : 0, ime_estimate, (char *)key, app);
         return event;
     }
 }
@@ -108,6 +172,7 @@ static bool kp_install_tap(void) {
 void kp_collector_run(void) {
     @autoreleasepool {
         kp_stopping = false;
+        kp_install_main_observers();
         while (!kp_stopping) {
             @autoreleasepool {
                 if (!kp_install_tap()) {

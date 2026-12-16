@@ -14,6 +14,7 @@ type App struct {
 	Permission      bool
 	Paused          bool
 	Metric          string
+	Year            int
 	Selected        string
 	AppMode         bool
 	Syncing         bool
@@ -60,7 +61,7 @@ func (app *App) View(c *ui.Context) {
 	mostUsed, mostUsedCount := app.Store.MostUsedShortcut(todayKey)
 
 	ui.Scroll(c).Fill().Background(palette.canvas).Children(func() {
-		ui.Column(c).Padding(22).Gap(14).Children(func() {
+		ui.Column(c).Padding(18).Gap(14).Children(func() {
 			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
 				ui.Column(c).Gap(2).Children(func() {
 					ui.Text(c, "KeyPulse").FontSize(24).Bold().TextColor(palette.ink)
@@ -125,7 +126,7 @@ func (app *App) View(c *ui.Context) {
 				card(c, "连续活跃", fmt.Sprintf("%d 天", app.Store.Streak(time.Now())), fmt.Sprintf("累计记录 %d 天", len(snapshot.Days)))
 			})
 
-			heatmap(c, snapshot, app.Metric, &app.Selected)
+			heatmap(c, snapshot, app.Metric, &app.Year, &app.Selected)
 
 			ui.Row(c).Gap(14).AlignItems(ui.Start).Children(func() {
 				ui.Column(c).Grow(1).Padding(14).Gap(12).Background(palette.surface).Border(1, palette.border).Radius(10).Children(func() {
