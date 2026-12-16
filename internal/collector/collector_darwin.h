@@ -7,7 +7,7 @@
 extern void kpGoEvent(uint16_t keycode, uint64_t flags, int key_down,
                       int secure, int ime, int printable, int ime_estimate,
                       char *key_name, char *app_name);
-extern void kpGoPermission(void);
+extern void kpGoPermission(int required);
 
 void kp_collector_run(void);
 void kp_collector_stop(void);

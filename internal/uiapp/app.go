@@ -19,8 +19,10 @@ type App struct {
 	Syncing         bool
 	SyncMessage     string
 	OpenPermissions func()
+	OnSync          func() (string, error)
 	permissionState atomic.Bool
 	pausedState     atomic.Bool
+	timeMode        bool
 }
 
 func (app *App) SetPermissionRequired(required bool) {
@@ -75,6 +77,15 @@ func (app *App) View(c *ui.Context) {
 				if ui.PrimaryButton(c, "同步 Voxt").Clicked() {
 					app.Syncing = true
 					app.SyncMessage = "正在同步历史记录"
+					if app.OnSync != nil {
+						message, err := app.OnSync()
+						if err != nil {
+							app.SyncMessage = message
+						} else {
+							app.SyncMessage = message
+						}
+					}
+					app.Syncing = false
 				}
 			})
 
@@ -118,8 +129,21 @@ func (app *App) View(c *ui.Context) {
 
 			ui.Row(c).Gap(14).Children(func() {
 				ui.Column(c).Grow(1).Padding(14).Gap(12).Background(palette.surface).Border(1, palette.border).Radius(10).Children(func() {
-					hourChart(c, selected)
-					matrix(c, snapshot)
+					ui.Row(c).Children(func() {
+						ui.Text(c, "分时段分布").FontSize(14).Bold()
+						ui.Spacer(c)
+						if ui.Button(c, "24 小时柱图").Clicked() {
+							app.timeMode = false
+						}
+						if ui.Button(c, "7 × 24 作息矩阵").Clicked() {
+							app.timeMode = true
+						}
+					})
+					if app.timeMode {
+						matrix(c, snapshot, app.Metric)
+					} else {
+						hourChart(c, selected, app.Metric, app.Selected)
+					}
 				})
 				ui.Column(c).Grow(1).Padding(14).Gap(12).Background(palette.surface).Border(1, palette.border).Radius(10).Children(func() {
 					ui.Row(c).Children(func() {

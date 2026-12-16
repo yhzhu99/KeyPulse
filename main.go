@@ -12,7 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -24,13 +27,16 @@ import (
 )
 
 type runtimeApp struct {
-	statistics *store.Store
-	dashboard  *uiapp.App
-	collector  *collector.Collector
-	window     *mygo.Window
-	tray       *mygo.Tray
-	lock       *os.File
-	mu         sync.Mutex
+	statistics    *store.Store
+	dashboard     *uiapp.App
+	collector     *collector.Collector
+	window        *mygo.Window
+	tray          *mygo.Tray
+	lock          *os.File
+	mu            sync.RWMutex
+	lastRefreshNS atomic.Int64
+	syncMu        sync.Mutex
+	quitting      bool
 }
 
 func main() {
@@ -51,16 +57,27 @@ func main() {
 	application := &runtimeApp{statistics: statistics, lock: lock}
 	application.dashboard = uiapp.New(statistics)
 	application.dashboard.OpenPermissions = collector.OpenPermissions
-	sink := eventSink{statistics: statistics, dashboard: application.dashboard}
+	application.dashboard.OnSync = application.syncMessage
+	sink := eventSink{
+		statistics: application.statistics,
+		dashboard:  application.dashboard,
+		refresh:    func() { application.refresh(false) },
+	}
 	application.collector = collector.New(sink)
 	_ = application.collector.Start()
-	application.syncVoxt()
+	_, _ = application.syncVoxt()
 
 	mygo.App.SetName("KeyPulse")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		application.quitting = true
 		application.collector.Stop()
 		_ = application.statistics.Close()
+	})
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		if application.tray != nil {
+			application.tray.Destroy()
+		}
 	})
 	mygo.App.WhenReady(application.ready)
 	if err := mygo.App.Run(); err != nil {
@@ -71,10 +88,14 @@ func main() {
 type eventSink struct {
 	statistics *store.Store
 	dashboard  *uiapp.App
+	refresh    func()
 }
 
 func (sink eventSink) PermissionRequired(required bool) {
 	sink.dashboard.SetPermissionRequired(required)
+	if sink.refresh != nil {
+		sink.refresh()
+	}
 }
 
 func (sink eventSink) Keyboard(event collector.KeyEvent) {
@@ -82,20 +103,52 @@ func (sink eventSink) Keyboard(event collector.KeyEvent) {
 		return
 	}
 	_ = sink.statistics.AddKeyboard(time.Now(), event.App, event.Estimated+collector.Estimate(event))
+	if sink.refresh != nil {
+		sink.refresh()
+	}
 }
 
 func (sink eventSink) Shortcut(event collector.ShortcutEvent) {
 	if sink.dashboard.Paused || sink.dashboard.IsPaused() || event.Secure {
 		return
 	}
-	if event.Secure {
-		return
-	}
 	_ = sink.statistics.AddShortcut(time.Now(), event.App, collector.NormalizeShortcut(event))
+	if sink.refresh != nil {
+		sink.refresh()
+	}
 }
 
-func (application *runtimeApp) syncVoxt() {
-	_, _ = voxt.New("").Sync(context.Background(), application.statistics)
+func (application *runtimeApp) syncVoxt() (voxt.Result, error) {
+	application.syncMu.Lock()
+	defer application.syncMu.Unlock()
+	result, err := voxt.New("").Sync(context.Background(), application.statistics)
+	application.refresh(true)
+	return result, err
+}
+
+func (application *runtimeApp) syncMessage() (string, error) {
+	result, err := application.syncVoxt()
+	if err != nil {
+		return "同步失败：" + err.Error(), err
+	}
+	return fmt.Sprintf("已同步 %d 条 Voxt 记录，新增 %d 条", result.Rows, result.Added), nil
+}
+
+func (application *runtimeApp) refresh(force bool) {
+	if !force {
+		now := time.Now().UnixNano()
+		last := application.lastRefreshNS.Load()
+		if now-last < int64(100*time.Millisecond) {
+			return
+		}
+		application.lastRefreshNS.Store(now)
+	}
+	application.mu.RLock()
+	window := application.window
+	application.mu.RUnlock()
+	if window != nil {
+		window.Invalidate()
+	}
 }
 
 func (application *runtimeApp) ready() {
@@ -104,6 +157,7 @@ func (application *runtimeApp) ready() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	application.mu.Lock()
 	application.window = mygo.NewWindow(mygo.WindowOptions{
 		Title:       "KeyPulse",
 		Width:       960,
@@ -114,21 +168,36 @@ func (application *runtimeApp) ready() {
 		Content:     ui.View(application.dashboard.View),
 		SkipTaskbar: true,
 	})
-	application.window.OnClose(func(event *mygo.CloseEvent) {
+	window := application.window
+	application.mu.Unlock()
+	window.OnClose(func(event *mygo.CloseEvent) {
+		if application.quitting {
+			return
+		}
 		event.PreventDefault()
-		application.window.Hide()
+		window.Hide()
 	})
+	window.OnShow(func() { application.refresh(true) })
 	application.tray.OnClick(func() {
-		if application.window.IsVisible() {
-			application.window.Hide()
+		if window.IsVisible() {
+			window.Hide()
 		} else {
-			application.window.Show()
+			window.Show()
+			application.refresh(true)
 		}
 	})
 	menu := mygo.NewMenu([]*mygo.MenuItem{
-		{Label: "打开面板", Click: func(*mygo.MenuItem, *mygo.Window) { application.window.Show() }},
-		{Label: "暂停/恢复统计", Click: func(*mygo.MenuItem, *mygo.Window) { application.dashboard.SetPaused(!application.dashboard.IsPaused()) }},
-		{Label: "立即同步 Voxt", Click: func(*mygo.MenuItem, *mygo.Window) { application.syncVoxt() }},
+		{Label: "打开面板", Click: func(*mygo.MenuItem, *mygo.Window) {
+			window.Show()
+			application.refresh(true)
+		}},
+		{Label: "暂停/恢复统计", Click: func(*mygo.MenuItem, *mygo.Window) {
+			application.dashboard.SetPaused(!application.dashboard.IsPaused())
+			application.refresh(true)
+		}},
+		{Label: "立即同步 Voxt", Click: func(*mygo.MenuItem, *mygo.Window) {
+			_, _ = application.syncVoxt()
+		}},
 		mygo.Separator(),
 		{Label: "退出 KeyPulse", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
 	})
@@ -144,7 +213,7 @@ func (application *runtimeApp) pollVoxt() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
-		application.syncVoxt()
+		_, _ = application.syncVoxt()
 	}
 }
 
@@ -154,10 +223,27 @@ func acquireLock() (*os.File, error) {
 	if err := os.MkdirAll(directory, 0755); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(directory, "keypulse.lock")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	return acquireLockAt(filepath.Join(directory, "keypulse.lock"))
+}
+
+func acquireLockAt(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
 		return nil, fmt.Errorf("KeyPulse 已在运行: %w", err)
+	}
+	if err := file.Truncate(0); err != nil {
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = file.Close()
+		return nil, err
+	}
+	if _, err := file.WriteString(strconv.Itoa(os.Getpid()) + "\n"); err != nil {
+		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+		_ = file.Close()
+		return nil, err
 	}
 	return file, nil
 }
@@ -167,6 +253,7 @@ func releaseLock(file *os.File) {
 		return
 	}
 	path := file.Name()
+	_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 	_ = file.Close()
 	_ = os.Remove(path)
 }

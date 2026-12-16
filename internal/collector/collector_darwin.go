@@ -101,10 +101,11 @@ func kpGoEvent(keycode C.uint16_t, flags C.uint64_t, keyDown C.int, secure C.int
 }
 
 //export kpGoPermission
-func kpGoPermission() {
+func kpGoPermission(required C.int) {
 	if collector := activeCollector; collector != nil {
-		collector.permission.Store(true)
-		collector.sink.PermissionRequired(true)
+		isRequired := required != 0
+		collector.permission.Store(isRequired)
+		collector.sink.PermissionRequired(isRequired)
 	}
 }
 

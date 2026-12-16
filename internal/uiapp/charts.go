@@ -8,25 +8,60 @@ import (
 	"github.com/yhzhu99/KeyPulse/internal/store"
 )
 
-func hourChart(c *ui.Context, day store.DayStats) {
+var weekdays = [...]string{"周一", "周二", "周三", "周四", "周五", "周六", "周日"}
+
+func weekdayIndex(day time.Time) int {
+	weekday := int(day.Weekday())
+	if weekday == 0 {
+		return 6
+	}
+	return weekday - 1
+}
+
+func metricHourValue(stats store.HourStats, metric string) int {
+	switch metric {
+	case "键盘击键":
+		return stats.Keyboard
+	case "Voxt 语音":
+		return stats.Voice
+	case "快捷键":
+		return stats.Shortcuts
+	default:
+		return stats.Keyboard + stats.Voice + stats.Shortcuts
+	}
+}
+
+func metricDayValue(day store.DayStats, metric string) int {
+	switch metric {
+	case "键盘击键":
+		return day.Keyboard
+	case "Voxt 语音":
+		return day.Voice
+	case "快捷键":
+		return day.Shortcuts
+	default:
+		return day.Keyboard + day.Voice + day.Shortcuts
+	}
+}
+
+func hourChart(c *ui.Context, day store.DayStats, metric, date string) {
 	peak := 1
 	for _, hour := range day.Hours {
-		value := hour.Keyboard + hour.Voice + hour.Shortcuts
-		if value > peak {
+		if value := metricHourValue(hour, metric); value > peak {
 			peak = value
 		}
 	}
 	ui.Column(c).Gap(7).Children(func() {
-		ui.Text(c, "当日 24 小时分时段").FontSize(14).Bold()
+		ui.Text(c, fmt.Sprintf("%s · 24 小时分时段", date)).FontSize(14).Bold()
 		ui.Row(c).Gap(2).Height(125).AlignItems(ui.End).Children(func() {
 			for hour, stats := range day.Hours {
-				value := stats.Keyboard + stats.Voice + stats.Shortcuts
+				value := metricHourValue(stats, metric)
 				height := float32(value) / float32(peak) * 92
 				if value > 0 && height < 3 {
 					height = 3
 				}
 				ui.Column(c).Grow(1).AlignItems(ui.Center).Justify(ui.End).Children(func() {
-					ui.Box(c).Width(10).Height(height).Background(palette.emerald).Radius(3).Tooltip(fmt.Sprintf("%02d 时 · %d 次", hour, value))
+					ui.Box(c).Width(10).Height(height).Background(heatColor(metric, heatLevel(value))).Radius(3).Tooltip(fmt.Sprintf("%02d 时 · %d", hour, value))
 					ui.Text(c, fmt.Sprintf("%d", hour)).FontSize(8).TextColor(palette.muted)
 				})
 			}
@@ -34,21 +69,16 @@ func hourChart(c *ui.Context, day store.DayStats) {
 	})
 }
 
-func matrix(c *ui.Context, snapshot store.Snapshot) {
+func matrix(c *ui.Context, snapshot store.Snapshot, metric string) {
 	var values [7][24]int
 	for date, day := range snapshot.Days {
 		parsed, err := time.ParseInLocation("2006-01-02", date, time.Local)
 		if err != nil {
 			continue
 		}
-		weekday := int(parsed.Weekday())
-		if weekday == 0 {
-			weekday = 6
-		} else {
-			weekday--
-		}
+		weekday := weekdayIndex(parsed)
 		for hour, stats := range day.Hours {
-			values[weekday][hour] += stats.Keyboard + stats.Voice + stats.Shortcuts
+			values[weekday][hour] += metricHourValue(stats, metric)
 		}
 	}
 	peak := 1
@@ -71,12 +101,19 @@ func matrix(c *ui.Context, snapshot store.Snapshot) {
 				ui.Text(c, label).Width(12).FontSize(8).TextColor(palette.muted)
 			}
 		})
-		for weekday := 0; weekday < 7; weekday++ {
+		for weekday := 0; weekday < len(weekdays); weekday++ {
 			ui.Row(c).Gap(2).Height(13).Children(func() {
-				ui.Text(c, fmt.Sprintf("周%d", weekday+1)).Width(24).FontSize(9).TextColor(palette.muted)
+				ui.Text(c, weekdays[weekday]).Width(24).FontSize(9).TextColor(palette.muted)
 				for hour := 0; hour < 24; hour++ {
 					value := values[weekday][hour]
-					ui.Box(c).Width(12).Height(12).Radius(2).Background(heatColor("综合输入", heatLevel(value*4/peak))).Tooltip(fmt.Sprintf("周%d %02d 时 · %d 次", weekday+1, hour, value))
+					level := 0
+					if value > 0 {
+						level = (value * 4) / peak
+						if level == 0 {
+							level = 1
+						}
+					}
+					ui.Box(c).Width(12).Height(12).Radius(2).Background(heatColor(metric, level)).Tooltip(fmt.Sprintf("%s %02d 时 · %d", weekdays[weekday], hour, value))
 				}
 			})
 		}

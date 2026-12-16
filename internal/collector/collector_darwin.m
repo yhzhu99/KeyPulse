@@ -56,63 +56,68 @@ static const char *kp_frontmost_app(void) {
 }
 
 static CGEventRef kp_event_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
-    (void)proxy;
-    (void)refcon;
-    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (kp_tap != NULL) CGEventTapEnable(kp_tap, true);
+    @autoreleasepool {
+        (void)proxy;
+        (void)refcon;
+        if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+            if (kp_tap != NULL) CGEventTapEnable(kp_tap, true);
+            return event;
+        }
+        if (type != kCGEventKeyDown || kp_stopping || IsSecureEventInputEnabled()) return event;
+
+        CGEventFlags flags = CGEventGetFlags(event);
+        CGKeyCode keycode = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        const char *key = kp_key_name(keycode);
+        bool ime = kp_is_ime();
+        bool printable = strlen(key) == 1 || strcmp(key, " ") == 0;
+        int ime_estimate = 0;
+        if (ime) {
+            UniChar characters[64] = {0};
+            UniCharCount length = 64;
+            CGEventKeyboardGetUnicodeString(event, length, &length, characters);
+            for (UniCharCount index = 0; index < length; index++) {
+                UniChar character = characters[index];
+                if (character != ' ' && character != '\t' && character != '\n' && character != '\r') ime_estimate++;
+            }
+            if (ime_estimate == 0 && ((key[0] >= '0' && key[0] <= '9') || strcmp(key, " ") == 0)) ime_estimate = 1;
+        }
+        const char *app = kp_frontmost_app();
+        kpGoEvent(keycode, flags, 1, 0, ime ? 1 : 0, printable ? 1 : 0, ime_estimate, (char *)key, (char *)app);
+        free((void *)app);
         return event;
     }
-    if (type != kCGEventKeyDown || kp_stopping || IsSecureEventInputEnabled()) return event;
-
-    CGEventFlags flags = CGEventGetFlags(event);
-    CGKeyCode keycode = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-    const char *key = kp_key_name(keycode);
-    bool ime = kp_is_ime();
-    bool printable = strlen(key) == 1 || strcmp(key, " ") == 0;
-    int ime_estimate = 0;
-    if (ime) {
-        UniChar characters[64] = {0};
-        UniCharCount length = 64;
-        CGEventKeyboardGetUnicodeString(event, length, &length, characters);
-        for (UniCharCount index = 0; index < length; index++) {
-            UniChar character = characters[index];
-            if (character != ' ' && character != '\t' && character != '\n' && character != '\r') {
-                ime_estimate++;
-            }
-        }
-        if (ime_estimate == 0 && ((key[0] >= '0' && key[0] <= '9') || strcmp(key, " ") == 0)) {
-            ime_estimate = 1;
-        }
-    }
-    const char *app = kp_frontmost_app();
-    kpGoEvent(keycode, flags, 1, 0, ime ? 1 : 0, printable ? 1 : 0, ime_estimate, (char *)key, (char *)app);
-    free((void *)app);
-    return event;
 }
 
 static bool kp_install_tap(void) {
-    if (kp_tap != NULL) return true;
-    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown);
-    kp_tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap,
-                              kCGEventTapOptionListenOnly, mask,
-                              kp_event_callback, NULL);
-    if (kp_tap == NULL) return false;
-    kp_source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, kp_tap, 0);
-    kp_run_loop = CFRunLoopGetCurrent();
-    CFRunLoopAddSource(kp_run_loop, kp_source, kCFRunLoopCommonModes);
-    CGEventTapEnable(kp_tap, true);
-    return true;
+    @autoreleasepool {
+        if (kp_tap != NULL) return true;
+        CGEventMask mask = CGEventMaskBit(kCGEventKeyDown);
+        kp_tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap,
+                                  kCGEventTapOptionListenOnly, mask,
+                                  kp_event_callback, NULL);
+        if (kp_tap == NULL) return false;
+        kp_source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, kp_tap, 0);
+        kp_run_loop = CFRunLoopGetCurrent();
+        CFRunLoopAddSource(kp_run_loop, kp_source, kCFRunLoopCommonModes);
+        CGEventTapEnable(kp_tap, true);
+        kpGoPermission(0);
+        return true;
+    }
 }
 
 void kp_collector_run(void) {
-    kp_stopping = false;
-    while (!kp_stopping) {
-        if (!kp_install_tap()) {
-            kpGoPermission();
-            [NSThread sleepForTimeInterval:2.0];
-            continue;
+    @autoreleasepool {
+        kp_stopping = false;
+        while (!kp_stopping) {
+            @autoreleasepool {
+                if (!kp_install_tap()) {
+                    kpGoPermission(1);
+                    [NSThread sleepForTimeInterval:2.0];
+                    continue;
+                }
+                CFRunLoopRun();
+            }
         }
-        CFRunLoopRun();
     }
 }
 

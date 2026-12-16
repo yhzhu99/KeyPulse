@@ -34,6 +34,9 @@ func shortcutPanel(c *ui.Context, snapshot store.Snapshot, showApps bool) {
 			right := applicationTotals[applications[j]]
 			return left.Keyboard+left.Voice > right.Keyboard+right.Voice
 		})
+		if len(applications) > 12 {
+			applications = applications[:12]
+		}
 		maximum := 1
 		for _, stats := range applicationTotals {
 			if total := stats.Keyboard + stats.Voice; total > maximum {
@@ -42,6 +45,9 @@ func shortcutPanel(c *ui.Context, snapshot store.Snapshot, showApps bool) {
 		}
 		ui.Column(c).Gap(7).Children(func() {
 			ui.Text(c, "常用应用输入分布").FontSize(14).Bold()
+			if len(applications) == 0 {
+				ui.Text(c, "暂无应用输入记录").FontSize(12).TextColor(palette.muted)
+			}
 			for _, name := range applications {
 				stats := applicationTotals[name]
 				total := stats.Keyboard + stats.Voice
@@ -49,7 +55,7 @@ func shortcutPanel(c *ui.Context, snapshot store.Snapshot, showApps bool) {
 				ui.Row(c).Gap(8).Children(func() {
 					ui.Text(c, name).Width(110).FontSize(12)
 					ui.Progress(c, ratio).Grow(1)
-					ui.Text(c, fmt.Sprintf("%d · %.0f%%", total, ratio*100)).Width(58).FontSize(10).TextColor(palette.secondary)
+					ui.Text(c, fmt.Sprintf("键盘 %d · Voxt %d 字", stats.Keyboard, stats.Voice)).Width(125).FontSize(10).TextColor(palette.secondary)
 				})
 			}
 		})
@@ -70,6 +76,9 @@ func shortcutPanel(c *ui.Context, snapshot store.Snapshot, showApps bool) {
 	}
 	ui.Column(c).Gap(7).Children(func() {
 		ui.Text(c, "高频快捷键 Top 12").FontSize(14).Bold()
+		if len(counts) == 0 {
+			ui.Text(c, "暂无快捷键记录").FontSize(12).TextColor(palette.muted)
+		}
 		for _, item := range counts {
 			ratio := float64(0)
 			if total > 0 {

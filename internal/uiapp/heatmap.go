@@ -97,11 +97,15 @@ func weekdayName(day time.Time) string {
 func heatmap(c *ui.Context, snapshot store.Snapshot, metric string, selected *string) {
 	end := mondayOfWeek(time.Now())
 	start := end.AddDate(0, 0, -51*7)
-	ui.Column(c).Gap(7).Children(func() {
+	ui.Column(c).Padding(14).Gap(7).Background(palette.surface).Border(1, palette.border).Radius(10).Children(func() {
 		ui.Row(c).Children(func() {
 			ui.Text(c, "过去一年").FontSize(14).Bold()
 			ui.Spacer(c)
-			ui.Text(c, "少 □□□□□ 多").FontSize(11).TextColor(palette.muted)
+			ui.Text(c, "少").FontSize(11).TextColor(palette.muted)
+			for level := 0; level < 5; level++ {
+				ui.Box(c).Width(11).Height(11).Radius(3).Background(heatColor(metric, level))
+			}
+			ui.Text(c, "多").FontSize(11).TextColor(palette.muted)
 		})
 		ui.Row(c).Gap(3).Children(func() {
 			ui.Text(c, "").Width(25)
