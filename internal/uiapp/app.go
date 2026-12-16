@@ -127,15 +127,23 @@ func (app *App) View(c *ui.Context) {
 
 			heatmap(c, snapshot, app.Metric, &app.Selected)
 
-			ui.Row(c).Gap(14).Children(func() {
+			ui.Row(c).Gap(14).AlignItems(ui.Start).Children(func() {
 				ui.Column(c).Grow(1).Padding(14).Gap(12).Background(palette.surface).Border(1, palette.border).Radius(10).Children(func() {
-					ui.Row(c).Children(func() {
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, "分时段分布").FontSize(14).Bold()
 						ui.Spacer(c)
-						if ui.Button(c, "24 小时柱图").Clicked() {
+						hourlyBtn := ui.Button(c, "24 小时柱图").Padding(4, 10).Radius(12)
+						if !app.timeMode {
+							hourlyBtn = hourlyBtn.Background(palette.ink).TextColor(palette.surface)
+						}
+						if hourlyBtn.Clicked() {
 							app.timeMode = false
 						}
-						if ui.Button(c, "7 × 24 作息矩阵").Clicked() {
+						matrixBtn := ui.Button(c, "7 × 24 矩阵").Padding(4, 10).Radius(12)
+						if app.timeMode {
+							matrixBtn = matrixBtn.Background(palette.ink).TextColor(palette.surface)
+						}
+						if matrixBtn.Clicked() {
 							app.timeMode = true
 						}
 					})
@@ -146,11 +154,22 @@ func (app *App) View(c *ui.Context) {
 					}
 				})
 				ui.Column(c).Grow(1).Padding(14).Gap(12).Background(palette.surface).Border(1, palette.border).Radius(10).Children(func() {
-					ui.Row(c).Children(func() {
-						ui.Text(c, "快捷键排行与应用分布").FontSize(14).Bold()
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "快捷键与应用分布").FontSize(14).Bold()
 						ui.Spacer(c)
-						if ui.Button(c, "切换视图").Clicked() {
-							app.AppMode = !app.AppMode
+						scBtn := ui.Button(c, "快捷键").Padding(4, 10).Radius(12)
+						if !app.AppMode {
+							scBtn = scBtn.Background(palette.ink).TextColor(palette.surface)
+						}
+						if scBtn.Clicked() {
+							app.AppMode = false
+						}
+						appBtn := ui.Button(c, "常用应用").Padding(4, 10).Radius(12)
+						if app.AppMode {
+							appBtn = appBtn.Background(palette.ink).TextColor(palette.surface)
+						}
+						if appBtn.Clicked() {
+							app.AppMode = true
 						}
 					})
 					shortcutPanel(c, snapshot, app.AppMode)
