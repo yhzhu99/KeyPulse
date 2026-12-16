@@ -7,7 +7,7 @@ KeyPulse 是一款原生 macOS 菜单栏统计工具，用于观察自己的输�
 - 物理击键数与键盘估算字数分开统计；安全输入开启时自动暂停采样。
 - 只读增量同步 VoxtNew 已完成记录，按记录 ID 去重，展示精确 Unicode 字数和音频时长。
 - GitHub 风格 52 × 7 年度热力图、当日 24 小时图、真实星期 × 小时矩阵、快捷键排行和分应用统计。
-- 原生菜单栏驻留、单实例锁、暂停/恢复统计和手动同步。
+- 原生菜单栏驻留、单实例锁、暂停/恢复统计和手动同步；单击图标打开原生 NSPopover 实时卡片，右键保留菜单。
 - 输入监控权限未授予时仍可启动并展示 Voxt 历史数据，面板内提供系统设置入口。
 
 ## 隐私
@@ -36,11 +36,17 @@ bash scripts/build-mac.sh darwin/arm64
 open dist/darwin-arm64/KeyPulse.app
 ```
 
+`build-mac.sh` 默认使用 MyGo 的签名方式；有本机签名证书时会自动使用第一个有效 codesigning identity。也可以显式指定稳定签名身份，减少 TCC 输入监控权限因 CDHash 变化而失效：
+
+```bash
+KEYPULSE_CODESIGN_IDENTITY="Developer ID Application: Example" bash scripts/build-mac.sh darwin/arm64
+```
+
 构建 Intel 版本时使用 `darwin/amd64`。应用包设置 `LSUIElement=true`，因此不会显示 Dock 图标。
 
 ## 权限
 
-首次运行如果没有输入监控权限，KeyPulse 会显示平静的权限提示，并继续读取 Voxt 历史数据。点击提示中的系统设置按钮，在“隐私与安全性 → 输入监控”中允许 KeyPulse；程序会自动重试挂载监听。权限只用于读取按键事件，不会修改事件。
+首次运行如果没有输入监控权限，KeyPulse 会显示平静的权限提示，并继续读取 Voxt 历史数据。程序通过系统的输入监控权限预检与请求 API 检测状态，并每 2 秒重试挂载监听。点击提示中的系统设置按钮，在“隐私与安全性 → 输入监控”中允许 KeyPulse；如果升级后设置仍显示已勾选但实时击键没有生效，请取消勾选、重新勾选并重启 KeyPulse。权限只用于读取按键事件，不会修改事件。
 
 ## 开发验证
 

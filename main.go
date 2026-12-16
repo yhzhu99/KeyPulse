@@ -27,16 +27,21 @@ import (
 )
 
 type runtimeApp struct {
-	statistics    *store.Store
-	dashboard     *uiapp.App
-	collector     *collector.Collector
-	window        *mygo.Window
-	tray          *mygo.Tray
-	lock          *os.File
-	mu            sync.RWMutex
-	lastRefreshNS atomic.Int64
-	syncMu        sync.Mutex
-	quitting      bool
+	statistics     *store.Store
+	dashboard      *uiapp.App
+	collector      *collector.Collector
+	window         *mygo.Window
+	popover        *mygo.Window
+	popoverClosing bool
+	tray           *mygo.Tray
+	lock           *os.File
+	mu             sync.RWMutex
+	lastRefreshNS  atomic.Int64
+	syncMu         sync.Mutex
+	quitting       bool
+	stopPoll       chan struct{}
+	voxtSignature  voxt.FileSignature
+	lastVoxtSync   time.Time
 }
 
 func main() {
@@ -54,7 +59,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	application := &runtimeApp{statistics: statistics, lock: lock}
+	application := &runtimeApp{
+		statistics: statistics,
+		lock:       lock,
+		stopPoll:   make(chan struct{}),
+	}
 	application.dashboard = uiapp.New(statistics)
 	application.dashboard.OpenPermissions = collector.OpenPermissions
 	application.dashboard.OnSync = application.syncMessage
@@ -66,17 +75,27 @@ func main() {
 	application.collector = collector.New(sink)
 	_ = application.collector.Start()
 	_, _ = application.syncVoxt()
+	application.voxtSignature = voxt.New("").Signature()
+	application.lastVoxtSync = time.Now()
 
 	mygo.App.SetName("KeyPulse")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		application.quitting = true
+		close(application.stopPoll)
 		application.collector.Stop()
 		_ = application.statistics.Close()
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
-		if application.tray != nil {
-			application.tray.Destroy()
+		application.mu.RLock()
+		popover := application.popover
+		tray := application.tray
+		application.mu.RUnlock()
+		if popover != nil {
+			popover.Close()
+		}
+		if tray != nil {
+			tray.Destroy()
 		}
 	})
 	mygo.App.WhenReady(application.ready)
@@ -122,6 +141,11 @@ func (application *runtimeApp) syncVoxt() (voxt.Result, error) {
 	application.syncMu.Lock()
 	defer application.syncMu.Unlock()
 	result, err := voxt.New("").Sync(context.Background(), application.statistics)
+	signature := voxt.New("").Signature()
+	application.mu.Lock()
+	application.lastVoxtSync = time.Now()
+	application.voxtSignature = signature
+	application.mu.Unlock()
 	application.refresh(true)
 	return result, err
 }
@@ -145,9 +169,13 @@ func (application *runtimeApp) refresh(force bool) {
 	}
 	application.mu.RLock()
 	window := application.window
+	popover := application.popover
 	application.mu.RUnlock()
 	if window != nil {
 		window.Invalidate()
+	}
+	if popover != nil {
+		popover.Invalidate()
 	}
 }
 
@@ -178,20 +206,10 @@ func (application *runtimeApp) ready() {
 		window.Hide()
 	})
 	window.OnShow(func() { application.refresh(true) })
-	application.tray.OnClick(func() {
-		if window.IsVisible() && window.IsFocused() {
-			window.Hide()
-		} else {
-			window.Show()
-			window.Focus()
-			application.refresh(true)
-		}
-	})
+	application.tray.OnClick(application.togglePopover)
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "打开面板", Click: func(*mygo.MenuItem, *mygo.Window) {
-			window.Show()
-			window.Focus()
-			application.refresh(true)
+			application.showDashboard()
 		}},
 		{Label: "暂停/恢复统计", Click: func(*mygo.MenuItem, *mygo.Window) {
 			application.dashboard.SetPaused(!application.dashboard.IsPaused())
@@ -204,18 +222,112 @@ func (application *runtimeApp) ready() {
 		{Label: "退出 KeyPulse", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
 	})
 	application.tray.OnRightClick(func() {
+		application.closePopover()
 		application.tray.SetMenu(menu)
+		defer application.tray.SetMenu(nil)
 		application.tray.PopUpMenu()
-		application.tray.SetMenu(nil)
 	})
 	go application.pollVoxt()
 }
 
+func (application *runtimeApp) showDashboard() {
+	application.closePopover()
+	application.mu.RLock()
+	window := application.window
+	application.mu.RUnlock()
+	if window != nil {
+		window.Show()
+		window.Focus()
+		application.refresh(true)
+	}
+}
+
+func (application *runtimeApp) closePopover() {
+	application.mu.Lock()
+	popover := application.popover
+	if popover != nil {
+		application.popoverClosing = true
+	}
+	application.mu.Unlock()
+	if popover != nil {
+		popover.Close()
+	}
+}
+
+func (application *runtimeApp) togglePopover() {
+	application.mu.Lock()
+	popover := application.popover
+	closing := application.popoverClosing
+	if popover != nil && !closing {
+		application.popoverClosing = true
+	}
+	application.mu.Unlock()
+	if popover != nil {
+		if !closing {
+			popover.Close()
+		}
+		return
+	}
+	if closing {
+		return
+	}
+	view := &uiapp.PopoverView{
+		Store:           application.statistics,
+		Permission:      func() bool { return application.dashboard.PermissionRequired() },
+		OpenPermissions: collector.OpenPermissions,
+		OpenDashboard:   application.showDashboard,
+		Paused:          func() bool { return application.dashboard.IsPaused() },
+		OnPause: func() {
+			application.dashboard.SetPaused(!application.dashboard.IsPaused())
+			application.refresh(true)
+		},
+		OnSync: application.syncMessage,
+		OnQuit: mygo.App.Quit,
+	}
+	popover = mygo.NewFlyout(mygo.FlyoutOptions{
+		Tray:      application.tray,
+		Placement: mygo.PlacementBottom,
+		Gap:       4,
+		Width:     340,
+		Height:    390,
+		Focusable: true,
+		Shadow:    true,
+		Popover:   true,
+		Content:   ui.View(view.View),
+	})
+	application.mu.Lock()
+	application.popover = popover
+	application.popoverClosing = false
+	application.mu.Unlock()
+	popover.OnClosed(func() {
+		application.mu.Lock()
+		if application.popover == popover {
+			application.popover = nil
+			application.popoverClosing = false
+		}
+		application.mu.Unlock()
+	})
+	application.refresh(true)
+}
+
 func (application *runtimeApp) pollVoxt() {
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
-		_, _ = application.syncVoxt()
+	for {
+		select {
+		case <-ticker.C:
+			syncer := voxt.New("")
+			signature := syncer.Signature()
+			application.mu.RLock()
+			lastSignature := application.voxtSignature
+			lastSync := application.lastVoxtSync
+			application.mu.RUnlock()
+			if !signature.Equal(lastSignature) || time.Since(lastSync) >= 30*time.Second {
+				_, _ = application.syncVoxt()
+			}
+		case <-application.stopPoll:
+			return
+		}
 	}
 }
 

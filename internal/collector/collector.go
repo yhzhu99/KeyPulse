@@ -4,12 +4,17 @@ import "strings"
 
 // KeyEvent is the privacy-safe portion of a keyboard event. It never carries typed text.
 type KeyEvent struct {
-	Key       string
-	App       string
-	Printable bool
-	IME       bool
-	Secure    bool
-	Estimated int
+	Key          string
+	App          string
+	Printable    bool
+	IME          bool
+	Secure       bool
+	Cmd          bool
+	Ctrl         bool
+	Alt          bool
+	Shift        bool
+	UnicodeCount int
+	Estimated    int
 }
 
 type ShortcutEvent struct {
@@ -28,7 +33,7 @@ type EventSink interface {
 
 // Estimate returns the exact ASCII estimate outside an input method.
 func Estimate(event KeyEvent) int {
-	if event.Secure || event.IME {
+	if event.Secure || event.IME || event.Cmd || event.Ctrl || event.Alt {
 		return 0
 	}
 	if event.Printable {

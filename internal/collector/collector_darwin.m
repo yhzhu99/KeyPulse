@@ -6,6 +6,9 @@
 #import <os/lock.h>
 #import <string.h>
 
+extern bool CGPreflightListenEventAccess(void) __attribute__((weak_import));
+extern bool CGRequestListenEventAccess(void) __attribute__((weak_import));
+
 static CFMachPortRef kp_tap;
 static CFRunLoopSourceRef kp_source;
 static CFRunLoopRef kp_run_loop;
@@ -134,20 +137,17 @@ static CGEventRef kp_event_callback(CGEventTapProxy proxy, CGEventType type, CGE
         const char *key = kp_key_name(keycode);
         bool ime = kp_is_ime();
         bool printable = strlen(key) == 1 || strcmp(key, " ") == 0;
-        int ime_estimate = 0;
-        if (ime) {
-            UniChar characters[64] = {0};
-            UniCharCount length = 64;
-            CGEventKeyboardGetUnicodeString(event, length, &length, characters);
-            for (UniCharCount index = 0; index < length; index++) {
-                UniChar character = characters[index];
-                if (character != ' ' && character != '\t' && character != '\n' && character != '\r') ime_estimate++;
-            }
-            if (ime_estimate == 0 && ((key[0] >= '0' && key[0] <= '9') || strcmp(key, " ") == 0)) ime_estimate = 1;
+        int unicode_count = 0;
+        UniChar characters[64] = {0};
+        UniCharCount length = 64;
+        CGEventKeyboardGetUnicodeString(event, length, &length, characters);
+        for (UniCharCount index = 0; index < length; index++) {
+            UniChar character = characters[index];
+            if (character > 0x7f && character != '\t' && character != '\n' && character != '\r') unicode_count++;
         }
         char app[256];
         kp_copy_frontmost_app(app, sizeof(app));
-        kpGoEvent(keycode, flags, 1, 0, ime ? 1 : 0, printable ? 1 : 0, ime_estimate, (char *)key, app);
+        kpGoEvent(keycode, flags, 1, 0, ime ? 1 : 0, printable ? 1 : 0, unicode_count, (char *)key, app);
         return event;
     }
 }
@@ -173,9 +173,13 @@ void kp_collector_run(void) {
     @autoreleasepool {
         kp_stopping = false;
         kp_install_main_observers();
+        if (!kp_preflight_listen_event_access()) {
+            kpGoPermission(1);
+            kp_request_listen_event_access();
+        }
         while (!kp_stopping) {
             @autoreleasepool {
-                if (!kp_install_tap()) {
+                        if (!kp_install_tap()) {
                     kpGoPermission(1);
                     [NSThread sleepForTimeInterval:2.0];
                     continue;
@@ -203,7 +207,20 @@ void kp_collector_stop(void) {
 
 bool kp_is_secure_event_input_enabled(void) { return IsSecureEventInputEnabled(); }
 
+bool kp_preflight_listen_event_access(void) {
+    return CGPreflightListenEventAccess == NULL || CGPreflightListenEventAccess();
+}
+
+void kp_request_listen_event_access(void) {
+    if (CGRequestListenEventAccess != NULL) {
+        CGRequestListenEventAccess();
+    }
+}
+
 void kp_open_input_monitoring_settings(void) {
-    NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"];
-    [[NSWorkspace sharedWorkspace] openURL:url];
+    @autoreleasepool {
+        kp_request_listen_event_access();
+        NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"];
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    }
 }

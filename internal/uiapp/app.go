@@ -92,13 +92,12 @@ func (app *App) View(c *ui.Context) {
 
 			if app.Permission || app.permissionState.Load() {
 				ui.Row(c).Padding(10).Gap(8).Background(ui.RGB(255, 248, 235)).Radius(7).Children(func() {
-					ui.Text(c, "键盘统计需要输入监控权限；Voxt 历史数据仍可正常查看。").FontSize(12).TextColor(palette.secondary)
-					ui.Spacer(c)
-					if ui.Button(c, "打开系统设置").Clicked() {
+					ui.Text(c, "键盘统计需要输入监控权限；Voxt 历史数据仍可正常查看。若升级后仍已勾选，请取消勾选、重新勾选并重启 KeyPulse。").FontSize(12).Grow(1).TextColor(palette.secondary)
+					if ui.Button(c, "打开设置并重新检测").Clicked() {
 						if app.OpenPermissions != nil {
 							app.OpenPermissions()
 						}
-						app.SyncMessage = "请在输入监控权限中允许 KeyPulse"
+						app.SyncMessage = "正在重新检测输入监控权限"
 					}
 				})
 			}

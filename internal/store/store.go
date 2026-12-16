@@ -235,10 +235,34 @@ func (s *Store) AddVoice(id string, at time.Time, app string, chars int, audioMS
 func (s *Store) Snapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	contents, _ := json.Marshal(s.data)
-	var snapshot Snapshot
-	_ = json.Unmarshal(contents, &snapshot)
-	return snapshot
+	return cloneSnapshot(s.data)
+}
+
+func cloneSnapshot(source Snapshot) Snapshot {
+	target := Snapshot{
+		Days:      make(map[string]DayStats, len(source.Days)),
+		Shortcuts: make(map[string]int, len(source.Shortcuts)),
+		Apps:      make(map[string]AppStats, len(source.Apps)),
+		VoxtIDs:   make(map[string]bool, len(source.VoxtIDs)),
+	}
+	for date, day := range source.Days {
+		copyDay := day
+		copyDay.ShortcutCounts = make(map[string]int, len(day.ShortcutCounts))
+		for shortcut, count := range day.ShortcutCounts {
+			copyDay.ShortcutCounts[shortcut] = count
+		}
+		target.Days[date] = copyDay
+	}
+	for shortcut, count := range source.Shortcuts {
+		target.Shortcuts[shortcut] = count
+	}
+	for app, stats := range source.Apps {
+		target.Apps[app] = stats
+	}
+	for id, seen := range source.VoxtIDs {
+		target.VoxtIDs[id] = seen
+	}
+	return target
 }
 
 func (s *Store) Dates() []string {
