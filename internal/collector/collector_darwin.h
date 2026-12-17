@@ -5,11 +5,18 @@
 #include <stdint.h>
 #include <stddef.h>
 
-extern void kpGoEvent(uint16_t keycode, uint64_t flags, int key_down,
+#define KP_EVENT_KEY_DOWN 1
+#define KP_EVENT_MODIFIER 2
+#define KP_EVENT_MEDIA 3
+
+extern void kpGoEvent(uint16_t keycode, uint64_t flags, int kind, int is_repeat,
                       int secure, int ime, int squirrel_rime, int printable, int unicode_count,
                       int char_class, int direct_cjk_count,
                       char *key_name, char *app_name);
 extern void kpGoPermission(int required);
+
+bool kp_modifier_press_edge(uint64_t previous_flags, uint64_t current_flags);
+bool kp_media_key_is_press(int64_t subtype, int64_t data1);
 
 void kp_collector_run(void);
 void kp_collector_stop(void);

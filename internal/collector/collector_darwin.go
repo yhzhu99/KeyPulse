@@ -29,7 +29,16 @@ type Collector struct {
 var activeCollector *Collector
 
 func New(sink EventSink) *Collector {
-	collector := &Collector{sink: sink, words: NewWordCounter()}
+	collector := &Collector{sink: sink}
+	collector.words = NewWordCounter()
+	collector.words.SetIdleHandler(func(app string, counts WordCounts) {
+		if collector.stopped.Load() || counts.EnWords == 0 {
+			return
+		}
+		if wordSink, ok := collector.sink.(WordSink); ok {
+			wordSink.WordCounts(app, counts)
+		}
+	})
 	collector.permission.Store(true)
 	return collector
 }
@@ -50,7 +59,6 @@ func (collector *Collector) Start() error {
 			defer runtime.UnlockOSThread()
 			C.kp_collector_run()
 		}()
-		go collector.flushLoop()
 	})
 	return nil
 }
@@ -60,28 +68,13 @@ func (collector *Collector) Stop() {
 		return
 	}
 	if sink, ok := collector.sink.(WordSink); ok {
-		if app, counts := collector.words.FlushIfIdle(time.Now().Add(4 * time.Second)); counts.EnWords > 0 {
+		app, counts := collector.words.FlushIfIdle(time.Now().Add(4 * time.Second))
+		if counts.EnWords > 0 {
 			sink.WordCounts(app, counts)
 		}
 	}
+	collector.words.Stop()
 	C.kp_collector_stop()
-}
-
-func (collector *Collector) flushLoop() {
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	for range ticker.C {
-		if collector.stopped.Load() {
-			return
-		}
-		app, counts := collector.words.FlushIfIdle(time.Now())
-		if counts.EnWords == 0 {
-			continue
-		}
-		if sink, ok := collector.sink.(WordSink); ok {
-			sink.WordCounts(app, counts)
-		}
-	}
 }
 
 func (collector *Collector) PermissionRequired() bool {
@@ -100,60 +93,123 @@ func (collector *Collector) RequestPermission() {
 	C.kp_request_listen_event_access()
 }
 
-//export kpGoEvent
-func kpGoEvent(keycode C.uint16_t, flags C.uint64_t, keyDown C.int, secure C.int, ime C.int, squirrelRime C.int, printable C.int, unicodeCount C.int, charClass C.int, directCJKCount C.int, keyName *C.char, appName *C.char) {
-	collector := activeCollector
-	if collector == nil || collector.sink == nil || keyDown == 0 {
+func (collector *Collector) markUnneededPermission() {
+	if collector.permission.Swap(false) {
+		collector.sink.PermissionRequired(false)
+	}
+}
+
+func (collector *Collector) chineseMode() bool {
+	if collector.isChinese == nil {
+		return false
+	}
+	return collector.isChinese()
+}
+
+func (collector *Collector) handleRepeatBackspace(ime, squirrel bool, app string) {
+	counts := collector.words.Process(WordSignal{
+		Class:       CharBackspace,
+		IME:         ime,
+		Rime:        squirrel,
+		ChineseMode: collector.chineseMode(),
+		App:         app,
+	})
+	if counts.EnWords != 0 || counts.EnChars != 0 {
+		if wordSink, ok := collector.sink.(WordSink); ok {
+			wordSink.WordCounts(app, counts)
+		}
+	}
+}
+
+func (collector *Collector) handleKeyDown(keycode uint16, flags uint64, repeat, secure, ime, squirrel, printable bool, unicodeCount, charClass, directCJKCount int, key, app string) {
+	if collector == nil || collector.sink == nil || secure {
 		return
 	}
-	collector.permission.Store(false)
-	collector.sink.PermissionRequired(false)
-	key := C.GoString(keyName)
-	app := C.GoString(appName)
-	modifierFlags := uint64(flags)
+	collector.markUnneededPermission()
+	if repeat {
+		if keycode == 51 {
+			collector.handleRepeatBackspace(ime, squirrel, app)
+		}
+		return
+	}
 	const (
 		commandFlag   = 1 << 20
 		shiftFlag     = 1 << 17
 		alternateFlag = 1 << 19
 		controlFlag   = 1 << 18
 	)
-	cmd := modifierFlags&commandFlag != 0
-	ctrl := modifierFlags&controlFlag != 0
-	alt := modifierFlags&alternateFlag != 0
-	shift := modifierFlags&shiftFlag != 0
+	cmd := flags&commandFlag != 0
+	ctrl := flags&controlFlag != 0
+	alt := flags&alternateFlag != 0
+	shift := flags&shiftFlag != 0
 	event := KeyEvent{
 		Key:          key,
 		App:          app,
-		Printable:    printable != 0,
-		IME:          ime != 0,
-		SquirrelRime: squirrelRime != 0,
-		Secure:       secure != 0,
+		Printable:    printable,
+		IME:          ime,
+		SquirrelRime: squirrel,
+		Secure:       secure,
 		Cmd:          cmd,
 		Ctrl:         ctrl,
 		Alt:          alt,
 		Shift:        shift,
-		UnicodeCount: int(unicodeCount),
+		UnicodeCount: unicodeCount,
 	}
-	chineseMode := false
-	if collector.isChinese != nil {
-		chineseMode = collector.isChinese()
-	}
-	counts := collector.words.Process(WordSignal{Class: className(int(charClass)), IME: event.IME, Rime: event.SquirrelRime, ChineseMode: chineseMode, Cmd: cmd, Ctrl: ctrl, Alt: alt, App: app, DirectCJKCount: int(directCJKCount)})
+	counts := collector.words.Process(WordSignal{
+		Class:          className(charClass),
+		IME:            event.IME,
+		Rime:           event.SquirrelRime,
+		ChineseMode:    collector.chineseMode(),
+		Cmd:            cmd,
+		Ctrl:           ctrl,
+		Alt:            alt,
+		App:            app,
+		DirectCJKCount: directCJKCount,
+	})
 	event.ZhChars, event.EnWords, event.EnChars = counts.ZhChars, counts.EnWords, counts.EnChars
 	collector.sink.Keyboard(event)
 
 	shortcut := ShortcutEvent{
 		Key:   key,
-		Cmd:   modifierFlags&commandFlag != 0,
-		Ctrl:  modifierFlags&controlFlag != 0,
-		Alt:   modifierFlags&alternateFlag != 0,
-		Shift: modifierFlags&shiftFlag != 0,
+		Cmd:   cmd,
+		Ctrl:  ctrl,
+		Alt:   alt,
+		Shift: shift,
 		App:   app,
 	}
 	if IsShortcut(shortcut) {
 		collector.sink.Shortcut(shortcut)
 	}
-	_ = keycode
+}
+
+// handleAuxKey records a modifier press edge or a media key press as one
+// physical keystroke. It intentionally bypasses shortcuts and the English
+// word state machine.
+func (collector *Collector) handleAuxKey(kind int, key, app string) {
+	if collector == nil || collector.sink == nil {
+		return
+	}
+	_ = kind
+	collector.markUnneededPermission()
+	collector.sink.Keyboard(KeyEvent{Key: key, App: app})
+}
+
+//export kpGoEvent
+func kpGoEvent(keycode C.uint16_t, flags C.uint64_t, kind C.int, isRepeat C.int, secure C.int, ime C.int, squirrelRime C.int, printable C.int, unicodeCount C.int, charClass C.int, directCJKCount C.int, keyName *C.char, appName *C.char) {
+	collector := activeCollector
+	if collector == nil || collector.sink == nil {
+		return
+	}
+	key := C.GoString(keyName)
+	app := C.GoString(appName)
+	switch int(kind) {
+	case 1:
+		collector.handleKeyDown(uint16(keycode), uint64(flags), isRepeat != 0, secure != 0,
+			ime != 0, squirrelRime != 0, printable != 0,
+			int(unicodeCount), int(charClass), int(directCJKCount), key, app)
+	case 2, 3:
+		collector.handleAuxKey(int(kind), key, app)
+	}
 }
 
 func className(class int) string {
@@ -171,6 +227,14 @@ func className(class int) string {
 	default:
 		return CharOther
 	}
+}
+
+func modifierPressEdge(previous, current uint64) bool {
+	return bool(C.kp_modifier_press_edge(C.uint64_t(previous), C.uint64_t(current)))
+}
+
+func mediaKeyIsPress(subtype, data1 int64) bool {
+	return bool(C.kp_media_key_is_press(C.int64_t(subtype), C.int64_t(data1)))
 }
 
 //export kpGoPermission

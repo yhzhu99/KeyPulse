@@ -65,3 +65,64 @@ func TestWordCounterTimeoutShortcutAndAppSwitch(t *testing.T) {
 		t.Fatalf("app switch flush: %+v", got)
 	}
 }
+
+func TestWordCounterSingleShotIdleTimer(t *testing.T) {
+	if got := NewWordCounter().timeout; got != 3*time.Second {
+		t.Fatalf("default idle timeout = %v, want 3s", got)
+	}
+	w := newWordCounterWithTimeout(150 * time.Millisecond)
+	if w.idleTimerActive() {
+		t.Fatal("fresh counter has an active timer")
+	}
+	settled := make(chan struct {
+		app    string
+		counts WordCounts
+	}, 4)
+	w.SetIdleHandler(func(app string, counts WordCounts) {
+		settled <- struct {
+			app    string
+			counts WordCounts
+		}{app, counts}
+	})
+	w.Process(WordSignal{App: "Editor", Class: CharLetter})
+	if !w.idleTimerActive() {
+		t.Fatal("pending word did not arm the idle timer")
+	}
+	time.Sleep(80 * time.Millisecond)
+	w.Process(WordSignal{App: "Editor", Class: CharLetter})
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case got := <-settled:
+		t.Fatalf("timer was not reset by the second keystroke: %+v", got)
+	default:
+	}
+	select {
+	case got := <-settled:
+		if got.app != "Editor" || got.counts.EnWords != 1 {
+			t.Fatalf("idle settlement = %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("idle timer did not settle pending word")
+	}
+	if w.idleTimerActive() {
+		t.Fatal("timer stayed active after settlement")
+	}
+	select {
+	case got := <-settled:
+		t.Fatalf("idle timer fired more than once: %+v", got)
+	case <-time.After(350 * time.Millisecond):
+	}
+
+	boundary := newWordCounterWithTimeout(150 * time.Millisecond)
+	if boundary.idleTimerActive() {
+		t.Fatal("fresh counter has an active timer")
+	}
+	boundary.Process(WordSignal{App: "Editor", Class: CharLetter})
+	if !boundary.idleTimerActive() {
+		t.Fatal("pending word did not arm timer")
+	}
+	boundary.Process(WordSignal{App: "Editor", Class: CharBoundary})
+	if boundary.idleTimerActive() {
+		t.Fatal("boundary left an idle timer armed")
+	}
+}
