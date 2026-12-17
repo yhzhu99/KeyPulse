@@ -56,6 +56,38 @@ func TestCountText(t *testing.T) {
 	}
 }
 
+func TestTodaySummaryZeroAllocAndConsistent(t *testing.T) {
+	s, _ := New(filepath.Join(t.TempDir(), "stats.json"))
+	at := time.Date(2026, 3, 4, 9, 30, 0, 0, time.Local)
+	_ = s.AddKeystroke(at, "编辑器")
+	_ = s.AddKeystroke(at, "编辑器")
+	_ = s.AddShortcut(at, "编辑器", "⌘C")
+	_ = s.AddRimeCommit(at, "编辑器", 3, 2, 10)
+	if _, err := s.AddVoiceCounts("voice-1", at, "编辑器", TextCounts{ZhChars: 4, EnWords: 1}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	date := at.Format("2006-01-02")
+	got := s.TodaySummary(date)
+	day := s.Snapshot().Days[date]
+	want := DaySummary{
+		OutputTotal:  day.OutputTotal(),
+		ZhTotal:      day.ZhTotal(),
+		EnWordsTotal: day.EnWordsTotal(),
+		Keystrokes:   day.Keystrokes,
+		Shortcuts:    day.Shortcuts,
+	}
+	if got != want {
+		t.Fatalf("TodaySummary = %+v, want %+v", got, want)
+	}
+	if allocs := testing.AllocsPerRun(200, func() { _ = s.TodaySummary(date) }); allocs != 0 {
+		t.Fatalf("TodaySummary allocated %v objects per call", allocs)
+	}
+	missing := s.TodaySummary("1999-01-01")
+	if missing != (DaySummary{}) {
+		t.Fatalf("missing date summary = %+v", missing)
+	}
+}
+
 func TestMigratesV1WithoutLegacyOutput(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.json")
 	legacy := `{"days":{"2026-01-02":{"keyboard":4,"estimated":99,"voice":20,"shortcuts":2,"hours":[{"keyboard":4,"estimated":99,"voice":20,"shortcuts":2}]}},"shortcuts":{"⌘C":2},"apps":{"Editor":{"Keyboard":4,"Voice":20}},"voxt_ids":{"old":true}}`

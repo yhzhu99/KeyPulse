@@ -336,6 +336,34 @@ func cloneSnapshot(source Snapshot) Snapshot {
 	}
 	return target
 }
+
+// DaySummary is the small, allocation-free view of one day used by the
+// menu bar hot path.
+type DaySummary struct {
+	OutputTotal  int
+	ZhTotal      int
+	EnWordsTotal int
+	Keystrokes   int
+	Shortcuts    int
+}
+
+// TodaySummary reads one day's integer totals under RLock without cloning the
+// snapshot maps.
+func (s *Store) TodaySummary(date string) DaySummary {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	day := s.data.Days[date]
+	zh := day.RimeZh + day.VoiceZh
+	en := day.KeyEnWords + day.VoiceEnWords
+	return DaySummary{
+		OutputTotal:  zh + en,
+		ZhTotal:      zh,
+		EnWordsTotal: en,
+		Keystrokes:   day.Keystrokes,
+		Shortcuts:    day.Shortcuts,
+	}
+}
+
 func (s *Store) Snapshot() Snapshot { s.mu.RLock(); defer s.mu.RUnlock(); return cloneSnapshot(s.data) }
 func (s *Store) Dates() []string {
 	snap := s.Snapshot()
