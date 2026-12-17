@@ -3,13 +3,12 @@ package rime
 import (
 	_ "embed"
 	"encoding/json"
-	"io"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/yhzhu99/KeyPulse/internal/collector"
@@ -27,25 +26,29 @@ const (
 	StatusConnected
 )
 
-type Watcher struct {
-	mu                  sync.RWMutex
-	home, events, state string
-	offset              int64
-	lastSig             fileSig
-	pending             string
-	chinese             bool
-	installed           bool
-	status              Status
-	started             bool
-	stop                chan struct{}
-	done                chan struct{}
-	onCommit            func(time.Time, string, int, int, int)
+type stateFileSig struct {
+	size    int64
+	modNano int64
 }
 
-type fileSig struct {
-	inode uint64
-	size  int64
-	mod   time.Time
+type Watcher struct {
+	mu            sync.RWMutex
+	home, dir     string
+	events, state string
+	stateSig      stateFileSig
+	hasStateSig   bool
+	chinese       bool
+	installed     bool
+	status        Status
+	started       bool
+	stop          chan struct{}
+	done          chan struct{}
+	stopOnce      sync.Once
+	consumeMu     sync.Mutex
+	kqMu          sync.Mutex
+	kqFD          int
+	wakeIdent     uint64
+	onCommit      func(time.Time, string, int, int, int)
 }
 
 func NewWatcher(home string, onCommit func(time.Time, string, int, int, int)) *Watcher {
@@ -54,8 +57,11 @@ func NewWatcher(home string, onCommit func(time.Time, string, int, int, int)) *W
 	}
 	dir := filepath.Join(home, "Library", "Application Support", "KeyPulse")
 	return &Watcher{
-		home: home, events: filepath.Join(dir, "rime-events.ndjson"), state: filepath.Join(dir, "rime-state.json"),
-		stop: make(chan struct{}), done: make(chan struct{}), onCommit: onCommit, status: StatusUnknown,
+		home: home, dir: dir,
+		events: filepath.Join(dir, "rime-events.ndjson"),
+		state:  filepath.Join(dir, "rime-state.json"),
+		stop:   make(chan struct{}), done: make(chan struct{}),
+		onCommit: onCommit, status: StatusUnknown, kqFD: -1,
 	}
 }
 
@@ -156,84 +162,63 @@ func (w *Watcher) Start() {
 	}
 	w.started = true
 	w.mu.Unlock()
-	go w.loop()
+	go w.run()
 }
 
 func (w *Watcher) Stop() {
-	w.mu.Lock()
+	w.mu.RLock()
 	started := w.started
-	w.mu.Unlock()
+	w.mu.RUnlock()
 	if !started {
 		return
 	}
-	select {
-	case <-w.stop:
-	default:
-		close(w.stop)
-	}
+	w.stopOnce.Do(func() { close(w.stop) })
+	w.triggerStop()
 	<-w.done
 }
 
 func (w *Watcher) IsChineseMode() bool { w.mu.RLock(); defer w.mu.RUnlock(); return w.chinese }
 func (w *Watcher) Status() Status      { w.mu.RLock(); defer w.mu.RUnlock(); return w.status }
 
-func (w *Watcher) loop() {
+func (w *Watcher) run() {
 	defer close(w.done)
-	ticker := time.NewTicker(300 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			w.consume()
-		case <-w.stop:
-			return
-		}
+	if err := os.MkdirAll(w.dir, 0755); err != nil {
+		<-w.stop
+		return
 	}
+	w.sweepProcessing()
+	w.watchLoop()
 }
 
-func inodeOf(info os.FileInfo) uint64 {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0
+func (w *Watcher) sweepProcessing() {
+	matches, err := filepath.Glob(filepath.Join(w.dir, "rime-events.processing.*"))
+	if err != nil {
+		return
 	}
-	return uint64(stat.Ino)
+	for _, path := range matches {
+		_ = os.Remove(path)
+	}
 }
 
 func (w *Watcher) consume() {
+	w.consumeMu.Lock()
+	defer w.consumeMu.Unlock()
 	w.readState()
-	info, err := os.Stat(w.events)
+	w.consumeEvents()
+}
+
+func (w *Watcher) consumeEvents() {
+	processing := filepath.Join(w.dir, fmt.Sprintf("rime-events.processing.%d", os.Getpid()))
+	if err := os.Rename(w.events, processing); err != nil {
+		return
+	}
+	defer os.Remove(processing)
+	data, err := os.ReadFile(processing)
 	if err != nil {
 		return
 	}
-	sig := fileSig{inode: inodeOf(info), size: info.Size(), mod: info.ModTime()}
-	if sig.inode != 0 && w.lastSig.inode != 0 && sig.inode != w.lastSig.inode {
-		w.offset = 0
-		w.pending = ""
-	}
-	if info.Size() < w.offset {
-		w.offset = 0
-		w.pending = ""
-	}
-	if sig == w.lastSig && info.Size() == w.offset {
-		return
-	}
-	f, err := os.Open(w.events)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	if _, err := f.Seek(w.offset, 0); err != nil {
-		return
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return
-	}
-	w.offset += int64(len(data))
-	w.pending += string(data)
-	parts := strings.Split(w.pending, "\n")
-	w.pending = parts[len(parts)-1]
-	for _, line := range parts[:len(parts)-1] {
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
@@ -250,16 +235,20 @@ func (w *Watcher) consume() {
 			w.onCommit(time.Unix(event.TS, 0), collector.FrontmostApp(), event.Zh, event.EnWords, event.EnChars)
 		}
 	}
-	w.lastSig = sig
-	if info.Size() > 64*1024 && w.offset >= info.Size() && w.pending == "" {
-		if os.Truncate(w.events, 0) == nil {
-			w.offset = 0
-			w.lastSig = fileSig{}
-		}
-	}
 }
 
 func (w *Watcher) readState() {
+	info, err := os.Stat(w.state)
+	if err != nil {
+		return
+	}
+	sig := stateFileSig{size: info.Size(), modNano: info.ModTime().UnixNano()}
+	w.mu.RLock()
+	unchanged := w.hasStateSig && w.stateSig == sig
+	w.mu.RUnlock()
+	if unchanged {
+		return
+	}
 	data, err := os.ReadFile(w.state)
 	if err != nil {
 		return
@@ -267,12 +256,15 @@ func (w *Watcher) readState() {
 	var state struct {
 		ASCII bool `json:"ascii_mode"`
 	}
-	if json.Unmarshal(data, &state) == nil {
-		w.mu.Lock()
-		w.chinese = !state.ASCII
-		w.status = StatusConnected
-		w.mu.Unlock()
+	if json.Unmarshal(data, &state) != nil {
+		return
 	}
+	w.mu.Lock()
+	w.stateSig = sig
+	w.hasStateSig = true
+	w.chinese = !state.ASCII
+	w.status = StatusConnected
+	w.mu.Unlock()
 }
 
 func AddRimeToStore(s *store.Store, at time.Time, app string, zh, enWords, enChars int) error {

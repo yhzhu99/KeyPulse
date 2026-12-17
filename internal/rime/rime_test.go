@@ -4,11 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-func newTestWatcher(t *testing.T) (*Watcher, string) {
+func newTestWatcher(t *testing.T, onCommit func(time.Time, string, int, int, int)) (*Watcher, string, string) {
 	t.Helper()
 	home := t.TempDir()
 	dir := filepath.Join(home, "Library", "Application Support", "KeyPulse")
@@ -18,7 +19,19 @@ func newTestWatcher(t *testing.T) (*Watcher, string) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	return NewWatcher(home, nil), filepath.Join(dir, "rime-events.ndjson")
+	return NewWatcher(home, onCommit), filepath.Join(dir, "rime-events.ndjson"), filepath.Join(dir, "rime-state.json")
+}
+
+func eventually(t *testing.T, timeout time.Duration, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
 }
 
 func TestEnsureInstalledMergesExistingPatch(t *testing.T) {
@@ -56,51 +69,174 @@ func TestEnsureInstalledMergesExistingPatch(t *testing.T) {
 	}
 }
 
-func TestConsumeIncrementalAndUTF8Counts(t *testing.T) {
-	w, path := newTestWatcher(t)
+func TestConsumeAtomicRenameAndUTF8Counts(t *testing.T) {
+	var mu sync.Mutex
 	var got []struct{ zh, words, chars int }
-	w.onCommit = func(_ time.Time, _ string, zh, words, chars int) {
+	w, eventsPath, _ := newTestWatcher(t, func(_ time.Time, _ string, zh, words, chars int) {
+		mu.Lock()
+		defer mu.Unlock()
 		got = append(got, struct{ zh, words, chars int }{zh, words, chars})
-	}
-	if err := os.WriteFile(path, []byte(`{"ts":1,"zh":2,"en_words":1,"en_chars":5}`+"\n"), 0600); err != nil {
+	})
+	if err := os.WriteFile(eventsPath, []byte(`{"ts":1,"zh":2,"en_words":1,"en_chars":5}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	w.consume()
+	mu.Lock()
 	if len(got) != 1 || got[0].zh != 2 || got[0].words != 1 || got[0].chars != 5 {
+		mu.Unlock()
 		t.Fatalf("first event: %+v", got)
 	}
-	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	mu.Unlock()
+	if _, err := os.Stat(eventsPath); !os.IsNotExist(err) {
+		t.Fatalf("event file was not atomically renamed away: %v", err)
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(filepath.Dir(eventsPath), "rime-events.processing.*")); len(leftovers) != 0 {
+		t.Fatalf("processing leftovers: %v", leftovers)
+	}
+
+	f, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, _ = f.WriteString(`{"ts":2,"zh":3,"en_words":2,"en_chars":8}` + "\n")
 	_ = f.Close()
 	w.consume()
+	mu.Lock()
+	defer mu.Unlock()
 	if len(got) != 2 || got[1].zh != 3 {
 		t.Fatalf("incremental event: %+v", got)
 	}
 }
 
-func TestConsumeResetsAfterExternalTruncateAndCompactsLargeFile(t *testing.T) {
-	w, path := newTestWatcher(t)
+func TestRestartNoReplayAndStaleProcessingSwept(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, "Library", "Application Support", "KeyPulse")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	eventsPath := filepath.Join(dir, "rime-events.ndjson")
+	if err := os.WriteFile(eventsPath, []byte(
+		`{"ts":1,"zh":2,"en_words":0,"en_chars":0}`+"\n"+
+			`{"ts":2,"zh":3,"en_words":1,"en_chars":4}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
 	count := 0
-	w.onCommit = func(_ time.Time, _ string, _, _, _ int) { count++ }
-	if err := os.WriteFile(path, []byte(`{"ts":1,"zh":1}`+"\n"+`{"ts":1,"zh":1}`+"\n"), 0600); err != nil {
+	first := NewWatcher(home, func(time.Time, string, int, int, int) {
+		mu.Lock()
+		count++
+		mu.Unlock()
+	})
+	first.Start()
+	eventually(t, 2*time.Second, "initial rime events", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return count == 2
+	})
+	first.Stop()
+	if _, err := os.Stat(eventsPath); !os.IsNotExist(err) {
+		t.Fatalf("consumed event file still exists: %v", err)
+	}
+
+	// Simulate a crash leftover and a fresh process; the old events must not
+	// replay and the stale processing file is cleaned up on startup.
+	leftover := filepath.Join(dir, "rime-events.processing.99999")
+	if err := os.WriteFile(leftover, []byte(`{"ts":3,"zh":9,"en_words":9,"en_chars":9}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	second := NewWatcher(home, func(time.Time, string, int, int, int) {
+		mu.Lock()
+		count++
+		mu.Unlock()
+	})
+	second.Start()
+	eventually(t, 2*time.Second, "stale processing sweep", func() bool {
+		_, err := os.Stat(leftover)
+		return os.IsNotExist(err)
+	})
+	time.Sleep(80 * time.Millisecond)
+	second.Stop()
+	mu.Lock()
+	defer mu.Unlock()
+	if count != 2 {
+		t.Fatalf("restart replayed historical rime events: count=%d", count)
+	}
+}
+
+func TestKqueueRealtimeEventsAndState(t *testing.T) {
+	commits := make(chan int, 4)
+	w, eventsPath, statePath := newTestWatcher(t, func(_ time.Time, _ string, zh, _, _ int) {
+		commits <- zh
+	})
+	// Start with an existing state file, then overwrite it in place to verify
+	// both directory and file vnode watches wake the watcher.
+	if err := os.WriteFile(statePath, []byte(`{"ascii_mode":true,"ts":0}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.Start()
+	defer w.Stop()
+	eventually(t, 2*time.Second, "initial state read", func() bool {
+		return w.Status() == StatusConnected && !w.IsChineseMode()
+	})
+	if err := os.WriteFile(statePath, []byte(`{"ascii_mode":false,"ts":1}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 2*time.Second, "chinese mode via kqueue", func() bool {
+		return w.IsChineseMode() && w.Status() == StatusConnected
+	})
+	if err := os.WriteFile(eventsPath, []byte(`{"ts":10,"zh":7,"en_words":1,"en_chars":3}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case zh := <-commits:
+		if zh != 7 {
+			t.Fatalf("zh = %d, want 7", zh)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("kqueue did not trigger rime event consumption in real time")
+	}
+	if err := os.WriteFile(statePath, []byte(`{"ascii_mode":true,"ts":2}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 2*time.Second, "ascii mode via kqueue", func() bool {
+		return !w.IsChineseMode()
+	})
+}
+
+func TestReadStateCachesUnchangedMtimeAndSize(t *testing.T) {
+	w, _, statePath := newTestWatcher(t, nil)
+	original := `{"ascii_mode":true} `  // 20 bytes with trailing space
+	alternate := `{"ascii_mode":false}` // same size as original
+	if len(original) != len(alternate) {
+		t.Fatalf("fixture sizes differ: %d vs %d", len(original), len(alternate))
+	}
+	if err := os.WriteFile(statePath, []byte(original), 0600); err != nil {
 		t.Fatal(err)
 	}
 	w.consume()
-	if err := os.WriteFile(path, []byte(`{"ts":2,"zh":2}`+"\n"), 0600); err != nil {
+	if w.Status() != StatusConnected || w.IsChineseMode() {
+		t.Fatalf("initial state: status=%v chinese=%v", w.Status(), w.IsChineseMode())
+	}
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, []byte(alternate), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(statePath, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
 	w.consume()
-	if count != 3 {
-		t.Fatalf("external truncate was not reread: %d", count)
+	if w.IsChineseMode() {
+		t.Fatal("unchanged mtime/size was parsed again")
 	}
-	large := strings.Repeat(`{"ts":3,"zh":1}`+"\n", 5000)
-	if err := os.WriteFile(path, []byte(large), 0600); err != nil {
+	future := info.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(statePath, future, future); err != nil {
 		t.Fatal(err)
 	}
-	w.offset, w.lastSig = 0, fileSig{}
 	w.consume()
-	info, _ := os.Stat(path)
-	if info.Size() != 0 || w.offset != 0 {
-		t.Fatalf("large event log not compacted: size=%d offset=%d", info.Size(), w.offset)
+	if !w.IsChineseMode() {
+		t.Fatal("changed state file was not parsed")
 	}
 }
