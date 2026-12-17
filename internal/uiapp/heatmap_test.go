@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/yhzhu99/KeyPulse/internal/store"
 )
 
@@ -83,5 +84,29 @@ func TestLatestActiveDayInYearRespectsMetricAndBoundary(t *testing.T) {
 	}
 	if got := latestActiveDayInYear(snap, 2026, "写作产出", today); got != "2026-12-16" {
 		t.Fatalf("2026 latest = %q, want 2026-12-16", got)
+	}
+}
+
+func TestComputeHeatmapLayoutSymmetryAndHitTest(t *testing.T) {
+	for _, width := range []float32{764, 904, 1204} {
+		l := computeHeatmapLayout(width, 53)
+		if l.totalW > width {
+			t.Fatalf("width=%.0f overflow: totalW=%.1f", width, l.totalW)
+		}
+		rightMargin := width - (l.originX + l.totalW)
+		if diff := l.originX - rightMargin; diff < -1.5 || diff > 1.5 {
+			t.Fatalf("width=%.0f asymmetric margins: left=%.1f right=%.1f", width, l.originX, rightMargin)
+		}
+		if util := l.totalW / width; util < 0.85 {
+			t.Fatalf("width=%.0f underutilized heatmap: %.1f%% (cell=%.1f gap=%.1f)", width, util*100, l.cell, l.gap)
+		}
+		// Verify hitTest maps cell center back to exact (col, row).
+		for _, tc := range [][2]int{{0, 0}, {26, 3}, {52, 6}} {
+			rect := l.cellRect(ui.Rect{}, tc[0], tc[1])
+			col, row, ok := l.hitTest(rect.X+rect.W/2, rect.Y+rect.H/2)
+			if !ok || col != tc[0] || row != tc[1] {
+				t.Fatalf("hitTest(%v) = (%d,%d,%v), want (%d,%d,true)", tc, col, row, ok, tc[0], tc[1])
+			}
+		}
 	}
 }

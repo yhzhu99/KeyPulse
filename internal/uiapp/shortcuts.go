@@ -1,93 +1,118 @@
 package uiapp
 
 import (
-	"fmt"
-	"sort"
-
 	"github.com/egoist/mygo/ui"
-	"github.com/yhzhu99/KeyPulse/internal/store"
 )
 
-func shortcutPanel(c *ui.Context, s store.Snapshot, apps bool) {
-	if apps {
-		type appRow struct {
-			name, key string
-			stats     store.AppStats
+func (a *App) renderDistributionList(c *ui.Context) {
+	if a.AppMode {
+		rows := a.cache.apps
+		if len(rows) == 0 {
+			ui.Column(c).Grow(1).FillWidth().Center().Children(func() {
+				ui.Text(c, "暂无应用记录").FontSize(12).TextColor(palette.muted)
+			})
+			return
 		}
-		rows := make([]appRow, 0, len(s.Apps))
-		for key, stats := range s.Apps {
-			name := key
-			if name == "" {
-				name = "未命名应用"
-			}
-			rows = append(rows, appRow{name, key, stats})
+		peak := float64(a.cache.appsPeak)
+		if peak <= 0 {
+			peak = 1
 		}
-		sort.Slice(rows, func(i, j int) bool {
-			if rows[i].stats.OutputTotal() == rows[j].stats.OutputTotal() {
-				return rows[i].stats.Keystrokes > rows[j].stats.Keystrokes
-			}
-			return rows[i].stats.OutputTotal() > rows[j].stats.OutputTotal()
-		})
-		if len(rows) > 12 {
-			rows = rows[:12]
-		}
-		peak := 1
-		for _, row := range rows {
-			if output := row.stats.OutputTotal(); output > peak {
-				peak = output
-			}
-		}
-		ui.Column(c).Gap(6).Children(func() {
-			ui.Text(c, "常用应用").Bold()
-			if len(rows) == 0 {
-				ui.Text(c, "暂无应用记录").TextColor(palette.muted)
-			}
-			for _, row := range rows {
-				stats := row.stats
-				ui.Row(c).Gap(6).Children(func() {
-					ui.Text(c, row.name).Width(90)
-					ui.Column(c).Grow(1).Gap(2).Children(func() {
-						ui.Text(c, fmt.Sprintf("中文 %d · 英文 %d · 击键 %d", stats.ZhChars+stats.VoiceZh, stats.EnWords+stats.VoiceEnWords, stats.Keystrokes)).FontSize(10).TextColor(palette.secondary)
-						ui.Progress(c, float64(stats.OutputTotal())/float64(peak)).Grow(1)
-					})
+		keystrokesOnly := rows[0].stats.OutputTotal() == 0
+		ui.Scroll(c).
+			Key("apps-scroll").
+			Grow(1).
+			FillWidth().
+			TrackScroll(&a.appsScroll).
+			ScrollbarInsets(2, 0, 2, 0).
+			Children(func() {
+				ui.Column(c).FillWidth().Padding(0, 10, 4, 0).Gap(10).Children(func() {
+					for i, row := range rows {
+						val := float64(row.stats.OutputTotal())
+						if keystrokesOnly {
+							val = float64(row.stats.Keystrokes)
+						}
+						ratio := val / peak
+						nameColor := palette.ink
+						barColor := palette.accent
+						if row.synthetic {
+							nameColor = palette.secondary
+							barColor = ui.RGB(100, 116, 139)
+						}
+						ui.Column(c).Key(i).FillWidth().Gap(4.5).Tooltip(row.tooltip).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+								ui.Text(c, row.name).
+									Grow(1).
+									MinWidth(0).
+									FontSize(12).
+									FontWeight(500).
+									TextColor(nameColor).
+									SingleLine().
+									Ellipsis("…")
+								ui.Text(c, row.summary).
+									Shrink(0).
+									FontSize(10.5).
+									FontFeatures("tnum").
+									TextColor(palette.muted).
+									SingleLine()
+							})
+							progressBar(c, ratio, 5, barColor)
+						})
+					}
 				})
-			}
+			})
+		return
+	}
+
+	rows := a.cache.shortcuts
+	if len(rows) == 0 {
+		ui.Column(c).Grow(1).FillWidth().Center().Children(func() {
+			ui.Text(c, "暂无快捷键记录").FontSize(12).TextColor(palette.muted)
 		})
 		return
 	}
-	keys := make([]string, 0, len(s.Shortcuts))
-	for key := range s.Shortcuts {
-		keys = append(keys, key)
+	peak := float64(rows[0].count)
+	if peak <= 0 {
+		peak = 1
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if s.Shortcuts[keys[i]] == s.Shortcuts[keys[j]] {
-			return keys[i] < keys[j]
-		}
-		return s.Shortcuts[keys[i]] > s.Shortcuts[keys[j]]
-	})
-	if len(keys) > 12 {
-		keys = keys[:12]
-	}
-	total := 0
-	for _, count := range s.Shortcuts {
-		total += count
-	}
-	ui.Column(c).Gap(6).Children(func() {
-		ui.Text(c, "高频快捷键 Top 12").Bold()
-		if len(keys) == 0 {
-			ui.Text(c, "暂无快捷键记录").TextColor(palette.muted)
-		}
-		for _, key := range keys {
-			count := s.Shortcuts[key]
-			ratio := float64(0)
-			if total > 0 {
-				ratio = float64(count) / float64(total)
-			}
-			ui.Row(c).Gap(6).Children(func() {
-				ui.Text(c, key).Width(60)
-				ui.Progress(c, ratio).Grow(1)
-				ui.Text(c, fmt.Sprintf("%d 次 · %.0f%%", count, ratio*100)).Width(82).TextColor(palette.secondary)
+	ui.Scroll(c).
+		Key("shortcuts-scroll").
+		Grow(1).
+		FillWidth().
+		TrackScroll(&a.shortcutsScroll).
+		ScrollbarInsets(2, 0, 2, 0).
+		Children(func() {
+			ui.Column(c).FillWidth().Padding(0, 10, 4, 0).Gap(8).Children(func() {
+				for i, row := range rows {
+					ui.Row(c).Key(i).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+						ui.Box(c).
+							Width(64).
+							Height(22).
+							Radius(5).
+							Background(palette.subtleBg).
+							Border(1, palette.border).
+							Center().
+							Shrink(0).
+							Children(func() {
+								ui.Text(c, row.key).
+									FontSize(11).
+									FontWeight(500).
+									TextColor(palette.ink).
+									SingleLine().
+									Ellipsis("…")
+							})
+						ui.Box(c).Grow(1).MinWidth(0).Children(func() {
+							progressBar(c, float64(row.count)/peak, 6, palette.indigo)
+						})
+						ui.Text(c, row.summary).
+							Width(78).
+							Shrink(0).
+							TextAlign(ui.End).
+							FontSize(11).
+							FontFeatures("tnum").
+							TextColor(palette.secondary).
+							SingleLine()
+					})
+				}
 			})
-		}
-	})
+		})
 }

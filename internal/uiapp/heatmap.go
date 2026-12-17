@@ -2,6 +2,7 @@ package uiapp
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -9,18 +10,12 @@ import (
 	"github.com/yhzhu99/KeyPulse/internal/store"
 )
 
-const (
-	heatCellSize = 11
-	heatCellGap  = 3
-	heatLabelW   = 25
-)
-
 var heatRamps = map[string][]ui.Color{
-	"写作产出": {ui.RGB(235, 237, 240), ui.RGB(198, 228, 214), ui.RGB(126, 201, 156), ui.RGB(67, 160, 106), ui.RGB(32, 112, 72)},
-	"中文字数": {ui.RGB(235, 237, 240), ui.RGB(198, 228, 214), ui.RGB(126, 201, 156), ui.RGB(67, 160, 106), ui.RGB(32, 112, 72)},
-	"英文词数": {ui.RGB(235, 237, 240), ui.RGB(216, 203, 232), ui.RGB(181, 153, 207), ui.RGB(143, 111, 176), ui.RGB(96, 65, 133)},
-	"物理击键": {ui.RGB(235, 237, 240), ui.RGB(198, 228, 214), ui.RGB(126, 201, 156), ui.RGB(67, 160, 106), ui.RGB(32, 112, 72)},
-	"快捷键":  {ui.RGB(235, 237, 240), ui.RGB(216, 203, 232), ui.RGB(181, 153, 207), ui.RGB(143, 111, 176), ui.RGB(96, 65, 133)},
+	"写作产出": {ui.RGB(235, 238, 244), ui.RGB(210, 227, 252), ui.RGB(147, 189, 249), ui.RGB(75, 137, 240), ui.RGB(30, 82, 197)},
+	"中文字数": {ui.RGB(235, 238, 244), ui.RGB(210, 227, 252), ui.RGB(147, 189, 249), ui.RGB(75, 137, 240), ui.RGB(30, 82, 197)},
+	"英文词数": {ui.RGB(235, 238, 244), ui.RGB(221, 223, 250), ui.RGB(171, 179, 244), ui.RGB(112, 123, 230), ui.RGB(67, 76, 196)},
+	"物理击键": {ui.RGB(235, 238, 244), ui.RGB(210, 227, 252), ui.RGB(147, 189, 249), ui.RGB(75, 137, 240), ui.RGB(30, 82, 197)},
+	"快捷键":  {ui.RGB(235, 238, 244), ui.RGB(221, 223, 250), ui.RGB(171, 179, 244), ui.RGB(112, 123, 230), ui.RGB(67, 76, 196)},
 }
 
 // scaledDayLevel uses the displayed period peak, so low-volume periods retain contrast.
@@ -170,8 +165,9 @@ func containsYear(years []int, target int) bool {
 }
 
 type monthSpan struct {
-	label string
-	cols  int
+	label    string
+	startCol int
+	cols     int
 }
 
 func monthSpans(cal calendarWindow) []monthSpan {
@@ -191,11 +187,11 @@ func monthSpans(cal calendarWindow) []monthSpan {
 	start, month := 0, monthAt(0)
 	for col := 1; col < cal.weeks; col++ {
 		if next := monthAt(col); next != month {
-			spans = append(spans, monthSpan{fmt.Sprintf("%d月", month), col - start})
+			spans = append(spans, monthSpan{label: fmt.Sprintf("%d月", month), startCol: start, cols: col - start})
 			start, month = col, next
 		}
 	}
-	return append(spans, monthSpan{fmt.Sprintf("%d月", month), cal.weeks - start})
+	return append(spans, monthSpan{label: fmt.Sprintf("%d月", month), startCol: start, cols: cal.weeks - start})
 }
 
 func weekdayName(day time.Time) string {
@@ -208,122 +204,338 @@ func formatDaySummary(date string, snapshot store.Snapshot) string {
 	if parsed, err := time.ParseInLocation("2006-01-02", date, time.Local); err == nil {
 		weekday = fmt.Sprintf("（%s）", weekdayName(parsed))
 	}
-	return fmt.Sprintf("%s%s · 产出 %d 字词（中文 %d · 英文 %d）· 击键 %d 次 · 快捷键 %d 次", date, weekday, stats.OutputTotal(), stats.ZhTotal(), stats.EnWordsTotal(), stats.Keystrokes, stats.Shortcuts)
+	return fmt.Sprintf("%s%s · 产出 %s 字词（中文 %s · 英文 %s）· 击键 %s 次 · 快捷键 %s 次",
+		date, weekday,
+		formatNumber(stats.OutputTotal()),
+		formatNumber(stats.ZhTotal()),
+		formatNumber(stats.EnWordsTotal()),
+		formatNumber(stats.Keystrokes),
+		formatNumber(stats.Shortcuts))
 }
 
-func heatmap(c *ui.Context, snapshot store.Snapshot, metric string, year *int, selected *string) {
-	today := time.Now().Local()
-	today = time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.Local)
-	todayKey := today.Format("2006-01-02")
-	years := availableYears(snapshot, today)
-	if !containsYear(years, *year) {
-		*year = 0
+func formatCompactHoverTip(date string, value int, metric string) string {
+	weekday := ""
+	if parsed, err := time.ParseInLocation("2006-01-02", date, time.Local); err == nil {
+		weekday = fmt.Sprintf("（%s）", weekdayName(parsed))
 	}
-	cal := buildCalendarWindow(*year, today)
-	peak, total, active := 0, 0, 0
-	for d := cal.firstDay; !d.After(cal.lastDay) && !d.After(today); d = d.AddDate(0, 0, 1) {
-		value := metricValue(snapshot.Days[d.Format("2006-01-02")], metric)
-		if value > 0 {
-			total += value
-			active++
-			if value > peak {
-				peak = value
-			}
+	return fmt.Sprintf("%s%s · %s %s", date, weekday, formatNumber(value), metricUnit(metric))
+}
+
+type heatmapLayout struct {
+	weeks    int
+	cell     float32
+	gap      float32
+	radius   float32
+	labelW   float32
+	labelGap float32
+	originX  float32
+	gridX    float32
+	gridY    float32
+	gridW    float32
+	gridH    float32
+	totalW   float32
+	totalH   float32
+	monthH   float32
+}
+
+// computeHeatmapLayout adaptively scales cell size & gap to the available card
+// width and centers the entire heatmap optically with symmetric left/right margins.
+func computeHeatmapLayout(availW float32, weeks int) heatmapLayout {
+	if weeks <= 0 {
+		weeks = 53
+	}
+	const labelW = float32(24)
+	const labelGap = float32(8)
+	const monthH = float32(15)
+	const monthGap = float32(6)
+	leftCol := labelW + labelGap
+
+	gap := float32(3)
+	if availW >= 1120 {
+		gap = 4
+	} else if availW < 760 {
+		gap = 2
+	}
+
+	gridAvail := availW - leftCol
+	if gridAvail < float32(weeks)*8 {
+		gridAvail = float32(weeks) * 8
+	}
+	rawCell := (gridAvail - float32(weeks-1)*gap) / float32(weeks)
+	cell := float32(math.Floor(float64(rawCell)))
+	if cell < 9 {
+		cell = 9
+	}
+	if cell > 18 {
+		cell = 18
+	}
+	// If rounding down left generous horizontal slack with gap=2, try gap=3 for crisper rhythm.
+	if gap == 2 {
+		if cand := float32(math.Floor(float64((gridAvail - float32(weeks-1)*3) / float32(weeks)))); cand >= 11 {
+			gap = 3
+			cell = cand
 		}
 	}
-	prefix := "近一年"
-	if *year > 0 {
-		prefix = fmt.Sprintf("%d 年", *year)
+
+	gridW := float32(weeks)*cell + float32(weeks-1)*gap
+	gridH := 7*cell + 6*gap
+	totalW := leftCol + gridW
+	originX := float32(math.Floor(float64(availW-totalW) / 2))
+	if originX < 0 {
+		originX = 0
 	}
-	spans := monthSpans(cal)
-	ui.Column(c).Padding(12).Gap(7).Background(palette.surface).Border(1, palette.border).Radius(9).Clip().Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Text(c, fmt.Sprintf("%s · %d %s · %d 个活跃日", prefix, total, metricUnit(metric), active)).FontSize(13).Bold()
-			ui.Spacer(c)
-			for _, value := range years {
-				label := "近一年"
-				if value > 0 {
-					label = fmt.Sprintf("%d", value)
-				}
-				button := ui.Button(c, label).Key(fmt.Sprintf("year-%d", value)).Padding(3, 8).Radius(11)
-				if *year == value {
-					button = button.Background(palette.ink).TextColor(palette.surface)
-				}
-				if button.Clicked() {
-					*year = value
-					if value == 0 || value == today.Year() {
-						*selected = todayKey
-					} else {
-						*selected = latestActiveDayInYear(snapshot, value, metric, today)
-					}
-				}
-			}
-		})
-		ui.Row(c).Gap(heatCellGap).Children(func() {
-			ui.Box(c).Width(heatLabelW).Height(12)
-			ui.Row(c).Gap(heatCellGap).Children(func() {
-				for _, span := range spans {
-					width := float32(span.cols*heatCellSize + (span.cols-1)*heatCellGap)
-					ui.Text(c, span.label).Width(width).SingleLine().FontSize(9).TextColor(palette.muted)
-				}
-			})
-		})
-		ui.Row(c).Gap(heatCellGap).Children(func() {
-			ui.Column(c).Width(heatLabelW).Gap(heatCellGap).Children(func() {
-				for row := 0; row < 7; row++ {
-					label := ""
-					if row == 0 {
-						label = "周一"
-					} else if row == 2 {
-						label = "周三"
-					} else if row == 4 {
-						label = "周五"
-					}
-					ui.Text(c, label).Height(heatCellSize).SingleLine().FontSize(9).TextColor(palette.muted)
-				}
-			})
-			ui.Column(c).Gap(heatCellGap).Children(func() {
-				for row := 0; row < 7; row++ {
-					ui.Row(c).Gap(heatCellGap).Children(func() {
-						for col := 0; col < cal.weeks; col++ {
-							day := cal.gridStart.AddDate(0, 0, col*7+row)
-							if day.Before(cal.firstDay) || day.After(cal.lastDay) {
-								ui.Box(c).Width(heatCellSize).Height(heatCellSize)
-								continue
-							}
-							key := day.Format("2006-01-02")
-							if day.After(today) {
-								ui.Box(c).Width(heatCellSize).Height(heatCellSize).Radius(2).Background(ui.RGB(245, 246, 248))
-								continue
-							}
-							stats := snapshot.Days[key]
-							cell := ui.ButtonBase(c).Key(fmt.Sprintf("heat-%d-%d", row, col)).Width(heatCellSize).Height(heatCellSize).Radius(2).Background(heatColor(metric, scaledDayLevel(metricValue(stats, metric), peak))).Label(key).Tooltip(formatDaySummary(key, snapshot))
-							if key == *selected {
-								cell = cell.Border(2, palette.ink)
-							} else if cell.Hovered() {
-								cell = cell.Border(1, palette.secondary)
-							}
-							if cell.Clicked() {
-								*selected = key
-							}
+	radius := float32(2.5)
+	if cell >= 13 {
+		radius = 3
+	}
+	return heatmapLayout{
+		weeks:    weeks,
+		cell:     cell,
+		gap:      gap,
+		radius:   radius,
+		labelW:   labelW,
+		labelGap: labelGap,
+		originX:  originX,
+		gridX:    originX + leftCol,
+		gridY:    monthH + monthGap,
+		gridW:    gridW,
+		gridH:    gridH,
+		totalW:   totalW,
+		totalH:   monthH + monthGap + gridH + 2,
+		monthH:   monthH,
+	}
+}
+
+func (l heatmapLayout) cellRect(origin ui.Rect, col, row int) ui.Rect {
+	step := l.cell + l.gap
+	return ui.Rect{
+		X: origin.X + l.gridX + float32(col)*step,
+		Y: origin.Y + l.gridY + float32(row)*step,
+		W: l.cell,
+		H: l.cell,
+	}
+}
+
+func (l heatmapLayout) hitTest(localX, localY float32) (col, row int, ok bool) {
+	rx := localX - l.gridX
+	ry := localY - l.gridY
+	if rx < 0 || ry < 0 || rx >= l.gridW || ry >= l.gridH {
+		return 0, 0, false
+	}
+	step := l.cell + l.gap
+	col = int(rx / step)
+	row = int(ry / step)
+	if col < 0 || col >= l.weeks || row < 0 || row >= 7 {
+		return 0, 0, false
+	}
+	if rx-float32(col)*step > l.cell || ry-float32(row)*step > l.cell {
+		return 0, 0, false
+	}
+	return col, row, true
+}
+
+func (a *App) renderHeatmapCard(c *ui.Context, today time.Time, availInnerW float32) {
+	todayKey := today.Format("2006-01-02")
+	years := a.cache.years
+	if !containsYear(years, a.Year) {
+		a.Year = 0
+	}
+	hc := a.cache.ensureHeatmap(a.Metric, a.Year, today)
+	tm := a.cache.ensureTextMetrics(c)
+
+	yearIdx := 0
+	for i, y := range years {
+		if y == a.Year {
+			yearIdx = i
+			break
+		}
+	}
+
+	layout := computeHeatmapLayout(availInnerW, hc.cal.weeks)
+	a.heatLayout = layout
+	if a.heatHoverIdx >= len(hc.cells) {
+		a.heatHoverIdx = -1
+	}
+
+	var tipLabel string
+	var tipW, tipH float32
+	if a.heatHoverIdx >= 0 {
+		cell := hc.cells[a.heatHoverIdx]
+		if cell.inSpan && !cell.future {
+			tipLabel = formatCompactHoverTip(cell.key, cell.value, a.Metric)
+			tipW, tipH = c.MeasureText(0, ui.Span{Text: tipLabel, Size: 11})
+		}
+	}
+
+	ui.Column(c).
+		FillWidth().
+		Padding(14, 16).
+		Gap(10).
+		Background(palette.surface).
+		Border(1, palette.border).
+		Radius(10).
+		Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, hc.headerText).
+					FontSize(13).
+					FontWeight(600).
+					FontFeatures("tnum").
+					TextColor(palette.ink).
+					SingleLine()
+				ui.Spacer(c)
+				if len(years) > 1 {
+					nextIdx := segmentedControl(c, "year", a.cache.yearLabels, yearIdx, true)
+					if nextIdx != yearIdx && nextIdx >= 0 && nextIdx < len(years) {
+						nextYear := years[nextIdx]
+						a.Year = nextYear
+						a.heatHoverIdx = -1
+						if nextYear == 0 || nextYear == today.Year() {
+							a.Selected = todayKey
+						} else {
+							a.Selected = latestActiveDayInYear(a.cache.snapshot, nextYear, a.Metric, today)
 						}
+					}
+				} else {
+					ui.Box(c).Padding(3, 9).Radius(6).Background(palette.subtleBg).Border(1, palette.border).Children(func() {
+						ui.Text(c, "近一年").FontSize(11).FontWeight(500).TextColor(palette.secondary).SingleLine()
 					})
 				}
 			})
-		})
-		ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, formatDaySummary(*selected, snapshot)).FontSize(10).TextColor(palette.secondary)
-			if *selected != todayKey && ui.Button(c, "回到今天").Padding(2, 7).Radius(10).Clicked() {
-				*selected, *year = todayKey, 0
+
+			canvasBox := ui.Box(c).
+				Key("heatmap-canvas").
+				FillWidth().
+				Height(layout.totalH).
+				Cursor(ui.CursorPointer).
+				HandleInput(func(ev ui.InputEvent) bool {
+					switch ev.Kind {
+					case ui.InputPointerMove:
+						col, row, ok := a.heatLayout.hitTest(ev.X, ev.Y)
+						next := -1
+						if ok {
+							idx := col*7 + row
+							if idx >= 0 && idx < len(hc.cells) && hc.cells[idx].inSpan && !hc.cells[idx].future {
+								next = idx
+							}
+						}
+						if next != a.heatHoverIdx {
+							a.heatHoverIdx = next
+							return true
+						}
+						return false
+					case ui.InputPointerDown:
+						if ev.Button != 0 {
+							return false
+						}
+						col, row, ok := a.heatLayout.hitTest(ev.X, ev.Y)
+						if !ok {
+							return false
+						}
+						idx := col*7 + row
+						if idx >= 0 && idx < len(hc.cells) && hc.cells[idx].inSpan && !hc.cells[idx].future {
+							a.Selected = hc.cells[idx].key
+							return true
+						}
+						return false
+					}
+					return false
+				}).
+				Draw(func(p *ui.Painter, r ui.Rect) {
+					a.heatRect = r
+					l := computeHeatmapLayout(r.W, hc.cal.weeks)
+					a.heatLayout = l
+					step := l.cell + l.gap
+
+					// Month labels aligned cleanly to each month's first week column.
+					monthY := r.Y + (l.monthH-tm.monthH)/2
+					lastRight := float32(-1e9)
+					for i, span := range hc.spans {
+						if i == 0 && span.cols <= 2 && len(hc.spans) > 1 {
+							continue
+						}
+						x := r.X + l.gridX + float32(span.startCol)*step
+						if x < lastRight+8 {
+							continue
+						}
+						p.Text(x, monthY, span.label, 10, palette.muted)
+						lastRight = x + 22
+					}
+
+					// Weekday labels right-aligned and vertically centered to rows 0, 2, 4.
+					for _, row := range [3]int{0, 2, 4} {
+						x := r.X + l.gridX - l.labelGap - tm.weekdayW[row]
+						y := r.Y + l.gridY + float32(row)*step + (l.cell-tm.weekdayH)/2
+						p.Text(x, y, weekdays[row], 10, palette.muted)
+					}
+
+					// 53x7 cells drawn directly in GPU batch with zero per-cell DOM overhead.
+					ramp := heatRamps[a.Metric]
+					if len(ramp) == 0 {
+						ramp = heatRamps["写作产出"]
+					}
+					selectedIdx := -1
+					for col := 0; col < hc.cal.weeks; col++ {
+						cx := r.X + l.gridX + float32(col)*step
+						for row := 0; row < 7; row++ {
+							idx := col*7 + row
+							cell := hc.cells[idx]
+							if !cell.inSpan {
+								continue
+							}
+							rect := ui.Rect{X: cx, Y: r.Y + l.gridY + float32(row)*step, W: l.cell, H: l.cell}
+							if cell.future {
+								p.Fill(rect, palette.futureCell, l.radius)
+								continue
+							}
+							p.Fill(rect, ramp[cell.level], l.radius)
+							if cell.key == a.Selected {
+								selectedIdx = idx
+							}
+						}
+					}
+					if a.heatHoverIdx >= 0 && a.heatHoverIdx < len(hc.cells) && a.heatHoverIdx != selectedIdx {
+						col, row := a.heatHoverIdx/7, a.heatHoverIdx%7
+						p.Stroke(l.cellRect(r, col, row), palette.secondary, l.radius, 1.2)
+					}
+					if selectedIdx >= 0 {
+						col, row := selectedIdx/7, selectedIdx%7
+						rect := l.cellRect(r, col, row)
+						outer := ui.Rect{X: rect.X - 1.5, Y: rect.Y - 1.5, W: rect.W + 3, H: rect.H + 3}
+						p.Stroke(outer, palette.ink, l.radius+1, 1.5)
+						p.Stroke(rect, palette.surface, l.radius, 1)
+					}
+				}).
+				DrawOver(func(p *ui.Painter, r ui.Rect) {
+					if tipLabel == "" || a.heatHoverIdx < 0 || a.heatHoverIdx >= len(hc.cells) {
+						return
+					}
+					l := computeHeatmapLayout(r.W, hc.cal.weeks)
+					col, row := a.heatHoverIdx/7, a.heatHoverIdx%7
+					anchor := l.cellRect(r, col, row)
+					drawFloatingTooltip(p, r, anchor, tipLabel, tipW, tipH, 11)
+				})
+			if !canvasBox.Hovered() {
+				a.heatHoverIdx = -1
 			}
-			ui.Spacer(c)
-			ui.Text(c, "少").FontSize(9).TextColor(palette.muted)
-			for level := 0; level < 5; level++ {
-				ui.Box(c).Width(9).Height(9).Radius(2).Background(heatColor(metric, level))
-			}
-			ui.Text(c, "多").FontSize(9).TextColor(palette.muted)
+
+			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, a.cache.ensureSelectedSummary(a.Selected)).
+					Grow(1).
+					MinWidth(0).
+					FontSize(11).
+					FontFeatures("tnum").
+					TextColor(palette.secondary).
+					SingleLine().
+					Ellipsis("…")
+				ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+					ui.Text(c, "少").FontSize(10).TextColor(palette.muted).SingleLine()
+					for level := 0; level < 5; level++ {
+						ui.Box(c).Size(10, 10).Radius(2.5).Background(heatColor(a.Metric, level))
+					}
+					ui.Text(c, "多").FontSize(10).TextColor(palette.muted).SingleLine()
+				})
+			})
 		})
-	})
 }
 
 func latestActiveDayInYear(snapshot store.Snapshot, year int, metric string, today time.Time) string {

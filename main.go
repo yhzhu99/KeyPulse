@@ -469,10 +469,10 @@ func (application *runtimeApp) ensureDashboardWindow() *mygo.Window {
 
 	window := mygo.NewWindow(mygo.WindowOptions{
 		Title:       "KeyPulse",
-		Width:       960,
-		Height:      680,
+		Width:       980,
+		Height:      720,
 		MinWidth:    840,
-		MinHeight:   600,
+		MinHeight:   620,
 		Hidden:      true,
 		Content:     ui.View(application.dashboard.View),
 		SkipTaskbar: true,
@@ -561,12 +561,16 @@ func (application *runtimeApp) togglePopover() {
 			application.refresh(true)
 		},
 	}
+	popoverHeight := 356
+	if application.dashboard.PermissionRequired() {
+		popoverHeight = 408
+	}
 	popover = mygo.NewFlyout(mygo.FlyoutOptions{
 		Tray:      application.tray,
 		Placement: mygo.PlacementBottom,
 		Gap:       4,
 		Width:     360,
-		Height:    430,
+		Height:    popoverHeight,
 		Focusable: true,
 		Shadow:    true,
 		Popover:   true,
