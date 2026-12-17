@@ -49,6 +49,8 @@ type runtimeApp struct {
 	voxtWatcherMu    sync.Mutex
 	lastTrayTitle    string
 	lastTrayTip      string
+	lastDashboardKey string
+	lastPopoverKey   string
 	showTitle        atomic.Bool
 }
 
@@ -286,7 +288,9 @@ func (application *runtimeApp) syncVoxt() (voxt.Result, error) {
 		application.voxtSignature = signature
 	}
 	application.mu.Unlock()
-	application.refresh(true)
+	if result.Added > 0 {
+		application.refresh(true)
+	}
 	return result, err
 }
 
@@ -333,6 +337,7 @@ func (application *runtimeApp) onVoxtChanged(signature voxt.FileSignature) {
 
 func (application *runtimeApp) syncMessage() (string, error) {
 	result, err := application.syncVoxt()
+	application.refresh(true)
 	if err != nil {
 		return "同步失败：" + err.Error(), err
 	}
@@ -360,6 +365,29 @@ func (application *runtimeApp) refresh(force bool) {
 	application.refreshScheduler.Request(force)
 }
 
+func (application *runtimeApp) refreshKey(todayDate string) string {
+	kb := ""
+	if application.dashboard.KeyboardStatus != nil {
+		kb = application.dashboard.KeyboardStatus()
+	}
+	rm := ""
+	if application.dashboard.RimeStatus != nil {
+		rm = application.dashboard.RimeStatus()
+	}
+	vx := ""
+	if application.dashboard.VoxtStatus != nil {
+		vx = application.dashboard.VoxtStatus()
+	}
+	return fmt.Sprintf("%d|%s|%t|%t|%s|%s|%s|%t",
+		application.statistics.Generation(),
+		todayDate,
+		application.dashboard.PermissionRequired(),
+		application.dashboard.IsPaused(),
+		kb, rm, vx,
+		application.showTitle.Load(),
+	)
+}
+
 func (application *runtimeApp) performRefresh() {
 	if application.quitting.Load() {
 		return
@@ -371,14 +399,18 @@ func (application *runtimeApp) performRefresh() {
 	popover := application.popover
 	tray := application.tray
 	application.mu.RUnlock()
-	if window != nil && window.IsVisible() {
+	todayDate := time.Now().Format("2006-01-02")
+	stateKey := application.refreshKey(todayDate)
+	if window != nil && window.IsVisible() && stateKey != application.lastDashboardKey {
+		application.lastDashboardKey = stateKey
 		window.Invalidate()
 	}
-	if popover != nil {
+	if popover != nil && stateKey != application.lastPopoverKey {
+		application.lastPopoverKey = stateKey
 		popover.Invalidate()
 	}
 	if tray != nil {
-		today := application.statistics.TodaySummary(time.Now().Format("2006-01-02"))
+		today := application.statistics.TodaySummary(todayDate)
 		title := ""
 		if application.showTitle.Load() {
 			title = trayTitle(today.OutputTotal)
@@ -452,7 +484,12 @@ func (application *runtimeApp) ensureDashboardWindow() *mygo.Window {
 		}
 		application.mu.Unlock()
 	})
-	window.OnShow(func() { application.refresh(true) })
+	window.OnShow(func() {
+		application.performMu.Lock()
+		application.lastDashboardKey = ""
+		application.performMu.Unlock()
+		application.refresh(true)
+	})
 	application.mu.Lock()
 	if application.window != nil && !application.window.IsDestroyed() {
 		existing := application.window
@@ -539,6 +576,9 @@ func (application *runtimeApp) togglePopover() {
 	application.popover = popover
 	application.popoverClosing = false
 	application.mu.Unlock()
+	application.performMu.Lock()
+	application.lastPopoverKey = ""
+	application.performMu.Unlock()
 	popover.OnClosed(func() {
 		application.mu.Lock()
 		if application.popover == popover {

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -71,10 +73,11 @@ type Snapshot struct {
 type Store struct {
 	mu         sync.RWMutex
 	persistMu  sync.Mutex
+	encodeBuf  bytes.Buffer
 	path       string
 	data       Snapshot
 	dirty      bool
-	generation uint64
+	generation atomic.Uint64
 	timer      *time.Timer
 }
 
@@ -143,6 +146,7 @@ func (s *Store) migrate() {
 	}
 	if s.cleanupAppBuckets() {
 		s.dirty = true
+		s.generation.Add(1)
 	}
 }
 
@@ -197,28 +201,35 @@ func (s *Store) cleanupAppBuckets() bool {
 
 func (s *Store) markDirtyLocked() {
 	s.dirty = true
-	s.generation++
+	s.generation.Add(1)
 	if s.timer == nil {
 		s.timer = time.AfterFunc(2500*time.Millisecond, func() { _ = s.Flush() })
 		return
 	}
 	s.timer.Reset(2500 * time.Millisecond)
 }
+
+// Generation returns a monotonically increasing version incremented on every store mutation.
+func (s *Store) Generation() uint64 {
+	return s.generation.Load()
+}
+
 func (s *Store) Save() error {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+	s.encodeBuf.Reset()
 	s.mu.RLock()
-	contents, err := json.MarshalIndent(s.data, "", "  ")
-	path, generation := s.path, s.generation
+	err := json.NewEncoder(&s.encodeBuf).Encode(s.data)
+	path, generation := s.path, s.generation.Load()
 	s.mu.RUnlock()
 	if err != nil {
 		return err
 	}
-	if err := writeAtomic(path, contents); err != nil {
+	if err := writeAtomic(path, s.encodeBuf.Bytes()); err != nil {
 		return err
 	}
 	s.mu.Lock()
-	if s.generation == generation {
+	if s.generation.Load() == generation {
 		s.dirty = false
 	}
 	s.mu.Unlock()
@@ -376,12 +387,22 @@ func (s *Store) AddVoiceCounts(id string, at time.Time, app string, counts TextC
 }
 
 func cloneSnapshot(source Snapshot) Snapshot {
-	target := Snapshot{Version: source.Version, Days: map[string]DayStats{}, Shortcuts: map[string]int{}, Apps: map[string]AppStats{}, VoxtIDs: map[string]bool{}}
+	target := Snapshot{
+		Version:   source.Version,
+		Days:      make(map[string]DayStats, len(source.Days)),
+		Shortcuts: make(map[string]int, len(source.Shortcuts)),
+		Apps:      make(map[string]AppStats, len(source.Apps)),
+		VoxtIDs:   make(map[string]bool, len(source.VoxtIDs)),
+	}
 	for date, day := range source.Days {
 		copyDay := day
-		copyDay.ShortcutCounts = map[string]int{}
-		for k, v := range day.ShortcutCounts {
-			copyDay.ShortcutCounts[k] = v
+		if len(day.ShortcutCounts) > 0 {
+			copyDay.ShortcutCounts = make(map[string]int, len(day.ShortcutCounts))
+			for k, v := range day.ShortcutCounts {
+				copyDay.ShortcutCounts[k] = v
+			}
+		} else {
+			copyDay.ShortcutCounts = nil
 		}
 		target.Days[date] = copyDay
 	}
@@ -393,6 +414,31 @@ func cloneSnapshot(source Snapshot) Snapshot {
 	}
 	for k, v := range source.VoxtIDs {
 		target.VoxtIDs[k] = v
+	}
+	return target
+}
+
+// ViewSnapshot returns a lightweight snapshot for dashboard rendering, omitting
+// internal Voxt dedup IDs and per-day shortcut maps that the dashboard does not read.
+func (s *Store) ViewSnapshot() Snapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	src := s.data
+	target := Snapshot{
+		Version:   src.Version,
+		Days:      make(map[string]DayStats, len(src.Days)),
+		Shortcuts: make(map[string]int, len(src.Shortcuts)),
+		Apps:      make(map[string]AppStats, len(src.Apps)),
+	}
+	for date, day := range src.Days {
+		day.ShortcutCounts = nil
+		target.Days[date] = day
+	}
+	for k, v := range src.Shortcuts {
+		target.Shortcuts[k] = v
+	}
+	for k, v := range src.Apps {
+		target.Apps[k] = v
 	}
 	return target
 }
@@ -424,32 +470,58 @@ func (s *Store) TodaySummary(date string) DaySummary {
 	}
 }
 
+func fillDateKey(buf *[10]byte, year int, month time.Month, day int) {
+	buf[0] = byte('0' + (year/1000)%10)
+	buf[1] = byte('0' + (year/100)%10)
+	buf[2] = byte('0' + (year/10)%10)
+	buf[3] = byte('0' + year%10)
+	buf[4] = '-'
+	m := int(month)
+	buf[5] = byte('0' + m/10)
+	buf[6] = byte('0' + m%10)
+	buf[7] = '-'
+	buf[8] = byte('0' + day/10)
+	buf[9] = byte('0' + day%10)
+}
+
 func (s *Store) Snapshot() Snapshot { s.mu.RLock(); defer s.mu.RUnlock(); return cloneSnapshot(s.data) }
 func (s *Store) Dates() []string {
-	snap := s.Snapshot()
-	out := make([]string, 0, len(snap.Days))
-	for d := range snap.Days {
+	s.mu.RLock()
+	out := make([]string, 0, len(s.data.Days))
+	for d := range s.data.Days {
 		out = append(out, d)
 	}
+	s.mu.RUnlock()
 	sort.Strings(out)
 	return out
 }
 func dayActive(d DayStats) bool { return d.Keystrokes > 0 || d.Shortcuts > 0 || d.OutputTotal() > 0 }
 func (s *Store) Streak(now time.Time) int {
-	snap := s.Snapshot()
 	day := now.Local()
-	if !dayActive(snap.Days[day.Format("2006-01-02")]) {
+	var buf [10]byte
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	y, m, d := day.Date()
+	fillDateKey(&buf, y, m, d)
+	if !dayActive(s.data.Days[string(buf[:])]) {
 		day = day.AddDate(0, 0, -1)
 	}
 	n := 0
-	for dayActive(snap.Days[day.Format("2006-01-02")]) {
+	for {
+		y, m, d = day.Date()
+		fillDateKey(&buf, y, m, d)
+		if !dayActive(s.data.Days[string(buf[:])]) {
+			break
+		}
 		n++
 		day = day.AddDate(0, 0, -1)
 	}
 	return n
 }
 func (s *Store) MostUsedShortcut(date string) (string, int) {
-	d := s.Snapshot().Days[date]
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d := s.data.Days[date]
 	best := ""
 	n := 0
 	for k, v := range d.ShortcutCounts {
@@ -460,11 +532,20 @@ func (s *Store) MostUsedShortcut(date string) (string, int) {
 	return best, n
 }
 func (s *Store) DayComparison(date string) (DayStats, DayStats) {
-	snap := s.Snapshot()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	today := s.data.Days[date]
+	today.ShortcutCounts = nil
 	at, e := time.ParseInLocation("2006-01-02", date, time.Local)
 	if e != nil {
-		return snap.Days[date], DayStats{}
+		return today, DayStats{}
 	}
-	return snap.Days[date], snap.Days[at.AddDate(0, 0, -1).Format("2006-01-02")]
+	prev := at.AddDate(0, 0, -1)
+	var buf [10]byte
+	y, m, d := prev.Date()
+	fillDateKey(&buf, y, m, d)
+	yesterday := s.data.Days[string(buf[:])]
+	yesterday.ShortcutCounts = nil
+	return today, yesterday
 }
 func (s *Store) Path() string { return s.path }

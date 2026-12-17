@@ -154,3 +154,33 @@ func TestCleanupLegacyUnknownAppBucketsPreservesTotals(t *testing.T) {
 		t.Fatalf("AddShortcut created zero-activity app entry")
 	}
 }
+
+func TestHotReadsZeroAllocAndGenerationTracking(t *testing.T) {
+	s, err := New(filepath.Join(t.TempDir(), "stats.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.Local)
+	g0 := s.Generation()
+	_ = s.AddKeystroke(now, "Rex")
+	_ = s.AddKeystroke(now.AddDate(0, 0, -1), "Rex")
+	_ = s.AddShortcut(now, "Rex", "⌘C")
+	if s.Generation() <= g0 {
+		t.Fatalf("generation did not advance: %d -> %d", g0, s.Generation())
+	}
+	today := now.Format("2006-01-02")
+	if allocs := testing.AllocsPerRun(200, func() {
+		_, _ = s.DayComparison(today)
+		_ = s.Streak(now)
+		_, _ = s.MostUsedShortcut(today)
+	}); allocs != 0 {
+		t.Fatalf("hot reads allocated %v objects per call, want 0", allocs)
+	}
+	view := s.ViewSnapshot()
+	if view.Days[today].Keystrokes != 1 || view.Shortcuts["⌘C"] != 1 || view.Apps["Rex"].Keystrokes != 2 {
+		t.Fatalf("ViewSnapshot mismatch: %+v", view)
+	}
+	if len(view.VoxtIDs) != 0 {
+		t.Fatalf("ViewSnapshot should omit internal VoxtIDs")
+	}
+}
