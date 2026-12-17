@@ -120,8 +120,8 @@ func kpVoxtRow(id *C.char, createdAt C.longlong, appName *C.char, resultText *C.
 	if text == "" {
 		text = C.GoString(rawText)
 	}
-	characters := store.UnicodeCount(text)
-	added, err := state.store.AddVoice(rowID, time.UnixMilli(int64(createdAt)), C.GoString(appName), characters, int64(audioMS))
+	counts := store.CountText(text)
+	added, err := state.store.AddVoiceCounts(rowID, time.UnixMilli(int64(createdAt)), C.GoString(appName), counts, int64(audioMS))
 	if err != nil {
 		state.err = err
 		return
@@ -129,7 +129,7 @@ func kpVoxtRow(id *C.char, createdAt C.longlong, appName *C.char, resultText *C.
 	state.result.Rows++
 	if added {
 		state.result.Added++
-		state.result.Characters += characters
+		state.result.Characters += counts.ZhChars + counts.EnWords
 		state.result.AudioMS += int64(audioMS)
 	}
 }

@@ -2,81 +2,48 @@ package collector
 
 import "strings"
 
-// KeyEvent is the privacy-safe portion of a keyboard event. It never carries typed text.
 type KeyEvent struct {
-	Key          string
-	App          string
-	Printable    bool
-	IME          bool
-	Secure       bool
-	Cmd          bool
-	Ctrl         bool
-	Alt          bool
-	Shift        bool
-	UnicodeCount int
-	Estimated    int
+	Key, App                                                    string
+	Printable, IME, SquirrelRime, Secure, Cmd, Ctrl, Alt, Shift bool
+	UnicodeCount                                                int
+	ZhChars, EnWords, EnChars                                   int
 }
-
 type ShortcutEvent struct {
-	Key            string
-	Cmd, Ctrl, Alt bool
-	Shift          bool
-	App            string
-	Secure         bool
+	Key                   string
+	Cmd, Ctrl, Alt, Shift bool
+	App                   string
+	Secure                bool
 }
-
 type EventSink interface {
 	Keyboard(KeyEvent)
 	Shortcut(ShortcutEvent)
 	PermissionRequired(bool)
 }
 
-// Estimate returns the exact ASCII estimate outside an input method.
-func Estimate(event KeyEvent) int {
-	if event.Secure || event.IME || event.Cmd || event.Ctrl || event.Alt {
-		return 0
-	}
-	if event.Printable {
-		return 1
-	}
-	return 0
+type WordSink interface {
+	WordCounts(app string, counts WordCounts)
 }
 
-// EstimateIMECommit counts a committed IME burst without persisting its contents.
-func EstimateIMECommit(text string) int {
-	count := 0
-	for _, r := range text {
-		if r != ' ' && r != '\t' && r != '\n' && r != '\r' {
-			count++
-		}
-	}
-	return count
-}
-
-// NormalizeShortcut emits the compact native modifier notation.
 func NormalizeShortcut(event ShortcutEvent) string {
-	parts := make([]string, 0, 5)
+	p := []string{}
 	if event.Cmd {
-		parts = append(parts, "⌘")
+		p = append(p, "⌘")
 	}
 	if event.Ctrl {
-		parts = append(parts, "⌃")
+		p = append(p, "⌃")
 	}
 	if event.Alt {
-		parts = append(parts, "⌥")
+		p = append(p, "⌥")
 	}
 	if event.Shift {
-		parts = append(parts, "⇧")
+		p = append(p, "⇧")
 	}
-	key := event.Key
-	if key == " " || key == "空格" {
-		key = "空格"
+	k := event.Key
+	if k == " " || k == "空格" {
+		k = "空格"
 	} else {
-		key = strings.ToUpper(strings.TrimSpace(key))
+		k = strings.ToUpper(strings.TrimSpace(k))
 	}
-	return strings.Join(parts, "") + key
+	return strings.Join(p, "") + k
 }
-
-func IsShortcut(event ShortcutEvent) bool {
-	return event.Cmd || event.Ctrl || event.Alt
-}
+func IsShortcut(event ShortcutEvent) bool { return event.Cmd || event.Ctrl || event.Alt }

@@ -7,6 +7,22 @@ import (
 	"testing"
 )
 
+func TestTrayTitle(t *testing.T) {
+	for _, test := range []struct {
+		output int
+		want   string
+	}{
+		{0, " 0字词"},
+		{999, " 999字词"},
+		{1000, " 1.0k"},
+		{1250, " 1.2k"},
+	} {
+		if got := trayTitle(test.output); got != test.want {
+			t.Fatalf("trayTitle(%d) = %q, want %q", test.output, got, test.want)
+		}
+	}
+}
+
 func TestAcquireLockUsesKernelLockAndPID(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keypulse.lock")
 	first, err := acquireLockAt(path)

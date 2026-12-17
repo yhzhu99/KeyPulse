@@ -16,6 +16,7 @@ static volatile bool kp_stopping;
 
 static os_unfair_lock kp_state_lock = OS_UNFAIR_LOCK_INIT;
 static bool kp_cached_ime = false;
+static bool kp_cached_squirrel = false;
 static char kp_cached_app[256] = "未知应用";
 static bool kp_observers_installed = false;
 static id kp_app_observer = nil;
@@ -25,6 +26,7 @@ static void kp_refresh_ime_on_main(void) {
     @autoreleasepool {
         TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
         bool result = false;
+        bool squirrel = false;
         if (source != NULL) {
             CFStringRef identifier = TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
             CFStringRef localized = TISGetInputSourceProperty(source, kTISPropertyLocalizedName);
@@ -32,9 +34,9 @@ static void kp_refresh_ime_on_main(void) {
             CFStringRef candidate = identifier != NULL ? identifier : localized;
             if (candidate != NULL && CFStringGetCString(candidate, buffer, sizeof(buffer), kCFStringEncodingUTF8)) {
                 NSString *value = [NSString stringWithUTF8String:buffer];
-                result = [value localizedCaseInsensitiveContainsString:@"rime"] ||
-                         [value localizedCaseInsensitiveContainsString:@"squirrel"] ||
-                         [value localizedCaseInsensitiveContainsString:@"pinyin"] ||
+                squirrel = [value localizedCaseInsensitiveContainsString:@"rime"] ||
+                           [value localizedCaseInsensitiveContainsString:@"squirrel"];
+                result = squirrel || [value localizedCaseInsensitiveContainsString:@"pinyin"] ||
                          [value localizedCaseInsensitiveContainsString:@"chinese"] ||
                          [value localizedCaseInsensitiveContainsString:@"拼音"] ||
                          [value localizedCaseInsensitiveContainsString:@"中文"];
@@ -44,11 +46,13 @@ static void kp_refresh_ime_on_main(void) {
                 result = [value localizedCaseInsensitiveContainsString:@"拼音"] ||
                          [value localizedCaseInsensitiveContainsString:@"中文"] ||
                          [value localizedCaseInsensitiveContainsString:@"鼠须管"];
+                squirrel = [value localizedCaseInsensitiveContainsString:@"鼠须管"];
             }
             CFRelease(source);
         }
         os_unfair_lock_lock(&kp_state_lock);
         kp_cached_ime = result;
+        kp_cached_squirrel = squirrel;
         os_unfair_lock_unlock(&kp_state_lock);
     }
 }
@@ -94,6 +98,13 @@ static void kp_install_main_observers(void) {
     });
 }
 
+static bool kp_is_cjk_scalar(uint32_t scalar) {
+    return (scalar >= 0x3400 && scalar <= 0x4DBF) ||
+           (scalar >= 0x4E00 && scalar <= 0x9FFF) ||
+           (scalar >= 0xF900 && scalar <= 0xFAFF) ||
+           (scalar >= 0x20000 && scalar <= 0x2FA1F);
+}
+
 static const char *kp_key_name(CGKeyCode code) {
     static const char *names[128] = {
         [0]="A", [1]="S", [2]="D", [3]="F", [4]="H", [5]="G", [6]="Z", [7]="X",
@@ -116,7 +127,14 @@ static bool kp_is_ime(void) {
     return value;
 }
 
-static void kp_copy_frontmost_app(char *buffer, size_t size) {
+static bool kp_is_squirrel(void) {
+    os_unfair_lock_lock(&kp_state_lock);
+    bool value = kp_cached_squirrel;
+    os_unfair_lock_unlock(&kp_state_lock);
+    return value;
+}
+
+void kp_copy_frontmost_app(char *buffer, size_t size) {
     os_unfair_lock_lock(&kp_state_lock);
     strlcpy(buffer, kp_cached_app, size);
     os_unfair_lock_unlock(&kp_state_lock);
@@ -136,18 +154,36 @@ static CGEventRef kp_event_callback(CGEventTapProxy proxy, CGEventType type, CGE
         CGKeyCode keycode = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
         const char *key = kp_key_name(keycode);
         bool ime = kp_is_ime();
-        bool printable = strlen(key) == 1 || strcmp(key, " ") == 0;
-        int unicode_count = 0;
+        bool squirrel = kp_is_squirrel();
         UniChar characters[64] = {0};
         UniCharCount length = 64;
         CGEventKeyboardGetUnicodeString(event, length, &length, characters);
+        int char_class = 6;
+        int direct_cjk_count = 0;
+        bool printable = false;
         for (UniCharCount index = 0; index < length; index++) {
-            UniChar character = characters[index];
-            if (character > 0x7f && character != '\t' && character != '\n' && character != '\r') unicode_count++;
+            uint32_t scalar = characters[index];
+            if (characters[index] >= 0xD800 && characters[index] <= 0xDBFF && index + 1 < length &&
+                characters[index + 1] >= 0xDC00 && characters[index + 1] <= 0xDFFF) {
+                UniChar high = characters[index];
+                UniChar low = characters[index + 1];
+                scalar = 0x10000 + (((uint32_t)high - 0xD800) << 10) +
+                         ((uint32_t)low - 0xDC00);
+                index++;
+            }
+            if (scalar >= 'A' && scalar <= 'Z') { char_class = 1; printable = true; }
+            else if (scalar >= 'a' && scalar <= 'z') { char_class = 1; printable = true; }
+            else if (scalar >= '0' && scalar <= '9') { char_class = 2; printable = true; }
+            else if (scalar == '\'' || scalar == '-') { char_class = 3; printable = true; }
+            else if (scalar == ' ' || scalar == '\t' || scalar == '\n' || scalar == '\r' || scalar < 0x20) char_class = 4;
+            else if (kp_is_cjk_scalar(scalar)) { direct_cjk_count++; char_class = 6; printable = true; }
+            else { char_class = 4; printable = true; }
         }
+        if (keycode == 51) char_class = 5;
+        if (length == 0 && (keycode == 36 || keycode == 48 || keycode == 49 || keycode == 123 || keycode == 124 || keycode == 125 || keycode == 126)) char_class = 4;
         char app[256];
         kp_copy_frontmost_app(app, sizeof(app));
-        kpGoEvent(keycode, flags, 1, 0, ime ? 1 : 0, printable ? 1 : 0, unicode_count, (char *)key, app);
+        kpGoEvent(keycode, flags, 1, 0, ime ? 1 : 0, squirrel ? 1 : 0, printable ? 1 : 0, direct_cjk_count, char_class, direct_cjk_count, (char *)key, app);
         return event;
     }
 }

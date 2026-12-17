@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/draw"
 	"image/png"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -21,6 +22,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/yhzhu99/KeyPulse/internal/collector"
+	"github.com/yhzhu99/KeyPulse/internal/rime"
 	"github.com/yhzhu99/KeyPulse/internal/store"
 	"github.com/yhzhu99/KeyPulse/internal/uiapp"
 	"github.com/yhzhu99/KeyPulse/internal/voxt"
@@ -42,6 +44,8 @@ type runtimeApp struct {
 	stopPoll       chan struct{}
 	voxtSignature  voxt.FileSignature
 	lastVoxtSync   time.Time
+	watcher        *rime.Watcher
+	showTitle      atomic.Bool
 }
 
 func main() {
@@ -59,20 +63,44 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	application := &runtimeApp{
-		statistics: statistics,
-		lock:       lock,
-		stopPoll:   make(chan struct{}),
-	}
+	application := &runtimeApp{statistics: statistics, lock: lock, stopPoll: make(chan struct{})}
+	application.showTitle.Store(true)
 	application.dashboard = uiapp.New(statistics)
 	application.dashboard.OpenPermissions = collector.OpenPermissions
 	application.dashboard.OnSync = application.syncMessage
+	application.dashboard.Restart = application.restart
+	application.watcher = rime.NewWatcher("", func(at time.Time, app string, zh, enWords, enChars int) {
+		if !application.dashboard.IsPaused() {
+			_ = statistics.AddRimeCommit(at, app, zh, enWords, enChars)
+			application.refresh(true)
+		}
+	})
+	_ = application.watcher.EnsureInstalled()
+	application.watcher.Start()
+	application.dashboard.RimeStatus = func() string {
+		switch application.watcher.Status() {
+		case rime.StatusConnected:
+			return "已连接"
+		case rime.StatusInstalled:
+			return "已安装"
+		default:
+			return "未检测到"
+		}
+	}
+	application.dashboard.VoxtStatus = func() string { return "正常" }
 	sink := eventSink{
 		statistics: application.statistics,
 		dashboard:  application.dashboard,
 		refresh:    func() { application.refresh(false) },
 	}
 	application.collector = collector.New(sink)
+	application.collector.SetChineseMode(application.watcher.IsChineseMode)
+	application.dashboard.KeyboardStatus = func() string {
+		if application.collector.PermissionRequired() {
+			return "待授权"
+		}
+		return "正常"
+	}
 	_ = application.collector.Start()
 	_, _ = application.syncVoxt()
 	application.voxtSignature = voxt.New("").Signature()
@@ -84,6 +112,7 @@ func main() {
 		application.quitting = true
 		close(application.stopPoll)
 		application.collector.Stop()
+		application.watcher.Stop()
 		_ = application.statistics.Close()
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
@@ -118,17 +147,33 @@ func (sink eventSink) PermissionRequired(required bool) {
 }
 
 func (sink eventSink) Keyboard(event collector.KeyEvent) {
-	if sink.dashboard.Paused || sink.dashboard.IsPaused() || event.Secure {
+	if sink.dashboard.IsPaused() || event.Secure {
 		return
 	}
-	_ = sink.statistics.AddKeyboard(time.Now(), event.App, event.Estimated+collector.Estimate(event))
+	_ = sink.statistics.AddKeystroke(time.Now(), event.App)
+	if event.ZhChars > 0 && !event.SquirrelRime {
+		_ = sink.statistics.AddDirectCJK(time.Now(), event.App, event.ZhChars)
+	}
+	if event.EnWords > 0 {
+		_ = sink.statistics.AddRimeCommit(time.Now(), event.App, 0, event.EnWords, event.EnChars)
+	}
+	if sink.refresh != nil {
+		sink.refresh()
+	}
+}
+
+func (sink eventSink) WordCounts(app string, counts collector.WordCounts) {
+	if sink.dashboard.IsPaused() || counts.EnWords == 0 {
+		return
+	}
+	_ = sink.statistics.AddRimeCommit(time.Now(), app, 0, counts.EnWords, counts.EnChars)
 	if sink.refresh != nil {
 		sink.refresh()
 	}
 }
 
 func (sink eventSink) Shortcut(event collector.ShortcutEvent) {
-	if sink.dashboard.Paused || sink.dashboard.IsPaused() || event.Secure {
+	if sink.dashboard.IsPaused() || event.Secure {
 		return
 	}
 	_ = sink.statistics.AddShortcut(time.Now(), event.App, collector.NormalizeShortcut(event))
@@ -158,6 +203,23 @@ func (application *runtimeApp) syncMessage() (string, error) {
 	return fmt.Sprintf("已同步 %d 条 Voxt 记录，新增 %d 条", result.Rows, result.Added), nil
 }
 
+func (application *runtimeApp) restart() {
+	path, _ := os.Executable()
+	if index := strings.Index(path, ".app/"); index >= 0 {
+		path = path[:index+4]
+	}
+	// Release the kernel lock before launching the replacement bundle.
+	application.mu.Lock()
+	lock := application.lock
+	application.lock = nil
+	application.mu.Unlock()
+	releaseLock(lock)
+	go func() {
+		_ = exec.Command("open", path).Run()
+		mygo.App.Quit()
+	}()
+}
+
 func (application *runtimeApp) refresh(force bool) {
 	if !force {
 		now := time.Now().UnixNano()
@@ -170,12 +232,22 @@ func (application *runtimeApp) refresh(force bool) {
 	application.mu.RLock()
 	window := application.window
 	popover := application.popover
+	tray := application.tray
 	application.mu.RUnlock()
 	if window != nil {
 		window.Invalidate()
 	}
 	if popover != nil {
 		popover.Invalidate()
+	}
+	if tray != nil {
+		today := application.statistics.Snapshot().Days[time.Now().Format("2006-01-02")]
+		title := ""
+		if application.showTitle.Load() {
+			title = trayTitle(today.OutputTotal())
+		}
+		tray.SetTitle(title)
+		tray.SetToolTip(fmt.Sprintf("今日产出 %d 字词 · 中文 %d · 英文 %d · 击键 %d", today.OutputTotal(), today.ZhTotal(), today.EnWordsTotal(), today.Keystrokes))
 	}
 }
 
@@ -275,20 +347,29 @@ func (application *runtimeApp) togglePopover() {
 		Store:           application.statistics,
 		Permission:      func() bool { return application.dashboard.PermissionRequired() },
 		OpenPermissions: collector.OpenPermissions,
+		Restart:         application.restart,
+		KeyboardStatus:  application.dashboard.KeyboardStatus,
+		RimeStatus:      application.dashboard.RimeStatus,
+		VoxtStatus:      application.dashboard.VoxtStatus,
 		OpenDashboard:   application.showDashboard,
 		Paused:          func() bool { return application.dashboard.IsPaused() },
 		OnPause: func() {
 			application.dashboard.SetPaused(!application.dashboard.IsPaused())
 			application.refresh(true)
 		},
-		OnSync: application.syncMessage,
-		OnQuit: mygo.App.Quit,
+		OnSync:    application.syncMessage,
+		OnQuit:    mygo.App.Quit,
+		ShowTitle: application.showTitle.Load,
+		SetShowTitle: func(value bool) {
+			application.showTitle.Store(value)
+			application.refresh(true)
+		},
 	}
 	popover = mygo.NewFlyout(mygo.FlyoutOptions{
 		Tray:      application.tray,
 		Placement: mygo.PlacementBottom,
 		Gap:       4,
-		Width:     340,
+		Width:     360,
 		Height:    430,
 		Focusable: true,
 		Shadow:    true,
@@ -372,18 +453,84 @@ func releaseLock(file *os.File) {
 	_ = os.Remove(path)
 }
 
+func trayTitle(output int) string {
+	if output >= 1000 {
+		return fmt.Sprintf(" %.1fk", float64(output)/1000)
+	}
+	return fmt.Sprintf(" %d字词", output)
+}
+
 func trayIcon() []byte {
 	canvas := image.NewNRGBA(image.Rect(0, 0, 32, 32))
-	ink := color.NRGBA{A: 255}
-	draw.Draw(canvas, image.Rect(5, 4, 27, 7), &image.Uniform{C: ink}, image.Point{}, draw.Src)
-	draw.Draw(canvas, image.Rect(5, 25, 27, 28), &image.Uniform{C: ink}, image.Point{}, draw.Src)
-	draw.Draw(canvas, image.Rect(5, 7, 8, 25), &image.Uniform{C: ink}, image.Point{}, draw.Src)
-	draw.Draw(canvas, image.Rect(24, 7, 27, 25), &image.Uniform{C: ink}, image.Point{}, draw.Src)
-	for x := 10; x < 23; x++ {
-		y := 16 + int(4*float64(x-10)/13)
-		draw.Draw(canvas, image.Rect(x, y, x+2, y+2), &image.Uniform{C: ink}, image.Point{}, draw.Src)
-	}
+	ink := color.NRGBA{R: 17, G: 24, B: 39, A: 255}
+	pulse := color.NRGBA{R: 52, G: 168, B: 118, A: 255}
+
+	// A rounded keycap silhouette keeps the template icon legible at 16px.
+	drawRoundedRect(canvas, image.Rect(4, 4, 28, 28), 6, ink)
+	drawRoundedRect(canvas, image.Rect(6, 6, 26, 26), 4, color.NRGBA{A: 0})
+	points := []image.Point{{8, 18}, {11, 18}, {13, 12}, {16, 21}, {19, 15}, {21, 18}, {24, 18}}
+	drawPolyline(canvas, points, pulse, 2)
+
 	var output bytes.Buffer
 	_ = png.Encode(&output, canvas)
 	return output.Bytes()
+}
+
+func drawRoundedRect(dst *image.NRGBA, rect image.Rectangle, radius int, c color.NRGBA) {
+	for y := rect.Min.Y; y < rect.Max.Y; y++ {
+		for x := rect.Min.X; x < rect.Max.X; x++ {
+			dx := minDistanceToEdge(x, rect.Min.X, rect.Max.X-1)
+			dy := minDistanceToEdge(y, rect.Min.Y, rect.Max.Y-1)
+			if dx >= radius || dy >= radius || (radius-dx)*(radius-dx)+(radius-dy)*(radius-dy) <= radius*radius {
+				dst.SetNRGBA(x, y, c)
+			}
+		}
+	}
+}
+
+func minDistanceToEdge(value, low, high int) int {
+	if value-low < high-value {
+		return value - low
+	}
+	return high - value
+}
+
+func drawPolyline(dst *image.NRGBA, points []image.Point, c color.NRGBA, width int) {
+	for i := 1; i < len(points); i++ {
+		drawSegment(dst, points[i-1], points[i], c, width)
+	}
+}
+
+func drawSegment(dst *image.NRGBA, from, to image.Point, c color.NRGBA, width int) {
+	dx, dy := to.X-from.X, to.Y-from.Y
+	steps := absInt(dx)
+	if absInt(dy) > steps {
+		steps = absInt(dy)
+	}
+	if steps == 0 {
+		drawCircle(dst, from, width/2, c)
+		return
+	}
+	for step := 0; step <= steps; step++ {
+		x := from.X + dx*step/steps
+		y := from.Y + dy*step/steps
+		drawCircle(dst, image.Point{X: x, Y: y}, width/2, c)
+	}
+}
+
+func drawCircle(dst *image.NRGBA, center image.Point, radius int, c color.NRGBA) {
+	for y := center.Y - radius; y <= center.Y+radius; y++ {
+		for x := center.X - radius; x <= center.X+radius; x++ {
+			if dx, dy := x-center.X, y-center.Y; dx*dx+dy*dy <= radius*radius {
+				dst.SetNRGBA(x, y, c)
+			}
+		}
+	}
+}
+
+func absInt(value int) int {
+	if value < 0 {
+		return -value
+	}
+	return value
 }

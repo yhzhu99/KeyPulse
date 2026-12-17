@@ -17,7 +17,7 @@ func TestMatrixWeekdayOrder(t *testing.T) {
 }
 
 func TestHeatScaleHasFiveDistinctLevels(t *testing.T) {
-	for _, metric := range []string{"综合输入", "键盘击键", "Voxt 语音", "快捷键"} {
+	for _, metric := range []string{"写作产出", "中文字数", "英文词数", "物理击键", "快捷键"} {
 		levels := make(map[string]bool)
 		for level := 0; level < 5; level++ {
 			color := heatColor(metric, level)

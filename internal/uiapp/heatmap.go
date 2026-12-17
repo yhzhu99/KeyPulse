@@ -12,46 +12,18 @@ import (
 const (
 	heatCellSize = 11
 	heatCellGap  = 3
-	heatLabelW   = 24
+	heatLabelW   = 25
 )
 
 var heatRamps = map[string][]ui.Color{
-	"综合输入": {
-		ui.RGB(235, 237, 240),
-		ui.RGB(198, 228, 214),
-		ui.RGB(126, 201, 156),
-		ui.RGB(67, 160, 106),
-		ui.RGB(32, 112, 72),
-	},
-	"键盘击键": {
-		ui.RGB(235, 237, 240),
-		ui.RGB(198, 228, 214),
-		ui.RGB(126, 201, 156),
-		ui.RGB(67, 160, 106),
-		ui.RGB(32, 112, 72),
-	},
-	"Voxt 语音": {
-		ui.RGB(235, 237, 240),
-		ui.RGB(202, 204, 240),
-		ui.RGB(157, 161, 222),
-		ui.RGB(105, 110, 190),
-		ui.RGB(66, 70, 143),
-	},
-	"快捷键": {
-		ui.RGB(235, 237, 240),
-		ui.RGB(216, 203, 232),
-		ui.RGB(181, 153, 207),
-		ui.RGB(143, 111, 176),
-		ui.RGB(96, 65, 133),
-	},
+	"写作产出": {ui.RGB(235, 237, 240), ui.RGB(198, 228, 214), ui.RGB(126, 201, 156), ui.RGB(67, 160, 106), ui.RGB(32, 112, 72)},
+	"中文字数": {ui.RGB(235, 237, 240), ui.RGB(198, 228, 214), ui.RGB(126, 201, 156), ui.RGB(67, 160, 106), ui.RGB(32, 112, 72)},
+	"英文词数": {ui.RGB(235, 237, 240), ui.RGB(216, 203, 232), ui.RGB(181, 153, 207), ui.RGB(143, 111, 176), ui.RGB(96, 65, 133)},
+	"物理击键": {ui.RGB(235, 237, 240), ui.RGB(198, 228, 214), ui.RGB(126, 201, 156), ui.RGB(67, 160, 106), ui.RGB(32, 112, 72)},
+	"快捷键":  {ui.RGB(235, 237, 240), ui.RGB(216, 203, 232), ui.RGB(181, 153, 207), ui.RGB(143, 111, 176), ui.RGB(96, 65, 133)},
 }
 
-func heatLevel(value int) int {
-	return scaledDayLevel(value, 100)
-}
-
-// scaledDayLevel maps a single day's count into GitHub's 0..4 intensity scale
-// using dynamic quartiles anchored by the displayed period's daily peak.
+// scaledDayLevel uses the displayed period peak, so low-volume periods retain contrast.
 func scaledDayLevel(value, periodPeak int) int {
 	if value <= 0 {
 		return 0
@@ -61,21 +33,23 @@ func scaledDayLevel(value, periodPeak int) int {
 	}
 	ratio := float64(value) / float64(periodPeak)
 	switch {
-	case ratio <= 0.25:
+	case ratio <= .25:
 		return 1
-	case ratio <= 0.50:
+	case ratio <= .5:
 		return 2
-	case ratio <= 0.75:
+	case ratio <= .75:
 		return 3
 	default:
 		return 4
 	}
 }
 
+func heatLevel(value int) int { return scaledDayLevel(value, 100) }
+
 func heatColor(metric string, level int) ui.Color {
 	ramp := heatRamps[metric]
 	if len(ramp) == 0 {
-		ramp = heatRamps["综合输入"]
+		ramp = heatRamps["写作产出"]
 	}
 	if level < 0 {
 		level = 0
@@ -88,91 +62,72 @@ func heatColor(metric string, level int) ui.Color {
 
 func metricValue(day store.DayStats, metric string) int {
 	switch metric {
-	case "键盘击键":
-		return day.Keyboard
-	case "Voxt 语音":
-		return day.Voice
+	case "中文字数":
+		return day.ZhTotal()
+	case "英文词数":
+		return day.EnWordsTotal()
+	case "物理击键":
+		return day.Keystrokes
 	case "快捷键":
 		return day.Shortcuts
 	default:
-		return day.Keyboard + day.Voice + day.Shortcuts
+		return day.OutputTotal()
 	}
 }
 
 func metricUnit(metric string) string {
 	switch metric {
-	case "键盘击键":
+	case "中文字数":
+		return "字"
+	case "英文词数":
+		return "词"
+	case "物理击键":
 		return "次击键"
-	case "Voxt 语音":
-		return "字语音"
 	case "快捷键":
 		return "次快捷键"
 	default:
-		return "次输入"
+		return "字词"
 	}
 }
 
-func mondayOfWeek(day time.Time) time.Time {
+func mondayOf(day time.Time) time.Time {
 	day = day.Local()
 	weekday := int(day.Weekday())
 	if weekday == 0 {
 		weekday = 7
 	}
-	return time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.Local).AddDate(0, 0, -(weekday - 1))
-}
-
-func weekdayName(day time.Time) string {
-	return [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}[day.Weekday()]
+	return time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.Local).AddDate(0, 0, 1-weekday)
 }
 
 type calendarWindow struct {
-	firstDay  time.Time
-	lastDay   time.Time
-	gridStart time.Time
-	weeks     int
+	firstDay, lastDay, gridStart time.Time
+	weeks                        int
 }
 
 func buildCalendarWindow(year int, today time.Time) calendarWindow {
 	today = time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.Local)
-	var firstDay, lastDay time.Time
-	if year <= 0 {
-		lastDay = today
-		firstDay = today.AddDate(0, 0, -364)
-	} else {
-		firstDay = time.Date(year, time.January, 1, 0, 0, 0, 0, time.Local)
-		lastDay = time.Date(year, time.December, 31, 0, 0, 0, 0, time.Local)
+	first, last := today.AddDate(0, 0, -364), today
+	if year > 0 {
+		first = time.Date(year, time.January, 1, 0, 0, 0, 0, time.Local)
+		last = time.Date(year, time.December, 31, 0, 0, 0, 0, time.Local)
 	}
-	gridStart := mondayOfWeek(firstDay)
-	lastMonday := mondayOfWeek(lastDay)
-	weeks := int(lastMonday.Sub(gridStart)/(7*24*time.Hour)) + 1
-	if weeks < 1 {
-		weeks = 1
-	}
-	return calendarWindow{
-		firstDay:  firstDay,
-		lastDay:   lastDay,
-		gridStart: gridStart,
-		weeks:     weeks,
-	}
+	start := mondayOf(first)
+	end := mondayOf(last)
+	return calendarWindow{firstDay: first, lastDay: last, gridStart: start, weeks: int(end.Sub(start)/(7*24*time.Hour)) + 1}
 }
 
-// availableYears returns [0 (rolling last year), currentYear, ...] descending.
 func availableYears(snapshot store.Snapshot, today time.Time) []int {
-	current := today.Year()
-	earliest := current - 1
+	seen := map[int]bool{0: true, today.Year(): true, today.Year() - 1: true}
 	for date := range snapshot.Days {
-		if parsed, err := time.ParseInLocation("2006-01-02", date, time.Local); err == nil {
-			if parsed.Year() < earliest {
-				earliest = parsed.Year()
-			}
+		if d, err := time.ParseInLocation("2006-01-02", date, time.Local); err == nil && d.Year() >= today.Year()-4 {
+			seen[d.Year()] = true
 		}
 	}
-	if current-earliest > 4 {
-		earliest = current - 4
-	}
 	years := []int{0}
-	for y := current; y >= earliest; y-- {
-		years = append(years, y)
+	for y := today.Year(); y >= today.Year()-4; y-- {
+		if seen[y] {
+			years = append(years, y)
+		}
 	}
 	return years
 }
@@ -183,10 +138,10 @@ type monthSpan struct {
 }
 
 func monthSpans(cal calendarWindow) []monthSpan {
-	if cal.weeks <= 0 {
+	if cal.weeks == 0 {
 		return nil
 	}
-	columnMonth := func(col int) time.Month {
+	monthAt := func(col int) time.Month {
 		for row := 0; row < 7; row++ {
 			d := cal.gridStart.AddDate(0, 0, col*7+row)
 			if !d.Before(cal.firstDay) && !d.After(cal.lastDay) {
@@ -196,24 +151,18 @@ func monthSpans(cal calendarWindow) []monthSpan {
 		return cal.gridStart.AddDate(0, 0, col*7).Month()
 	}
 	var spans []monthSpan
-	currentMonth := columnMonth(0)
-	spanStart := 0
+	start, month := 0, monthAt(0)
 	for col := 1; col < cal.weeks; col++ {
-		m := columnMonth(col)
-		if m != currentMonth {
-			spans = append(spans, monthSpan{
-				label: fmt.Sprintf("%d月", int(currentMonth)),
-				cols:  col - spanStart,
-			})
-			currentMonth = m
-			spanStart = col
+		if next := monthAt(col); next != month {
+			spans = append(spans, monthSpan{fmt.Sprintf("%d月", month), col - start})
+			start, month = col, next
 		}
 	}
-	spans = append(spans, monthSpan{
-		label: fmt.Sprintf("%d月", int(currentMonth)),
-		cols:  cal.weeks - spanStart,
-	})
-	return spans
+	return append(spans, monthSpan{fmt.Sprintf("%d月", month), cal.weeks - start})
+}
+
+func weekdayName(day time.Time) string {
+	return [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}[day.Weekday()]
 }
 
 func formatDaySummary(date string, snapshot store.Snapshot) string {
@@ -222,84 +171,64 @@ func formatDaySummary(date string, snapshot store.Snapshot) string {
 	if parsed, err := time.ParseInLocation("2006-01-02", date, time.Local); err == nil {
 		weekday = fmt.Sprintf("（%s）", weekdayName(parsed))
 	}
-	return fmt.Sprintf("已选 %s%s · 击键 %d（估算 %d 字）· Voxt %d 字（%d 秒）· 快捷键 %d 次",
-		date, weekday, stats.Keyboard, stats.Estimated, stats.Voice, stats.AudioMS/1000, stats.Shortcuts)
+	return fmt.Sprintf("%s%s · 产出 %d 字词（中文 %d · 英文 %d）· 击键 %d 次 · 快捷键 %d 次", date, weekday, stats.OutputTotal(), stats.ZhTotal(), stats.EnWordsTotal(), stats.Keystrokes, stats.Shortcuts)
 }
 
 func heatmap(c *ui.Context, snapshot store.Snapshot, metric string, year *int, selected *string) {
-	now := time.Now().Local()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
+	today := time.Now().Local()
+	today = time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.Local)
 	todayKey := today.Format("2006-01-02")
 	cal := buildCalendarWindow(*year, today)
-	spans := monthSpans(cal)
-	years := availableYears(snapshot, today)
-
-	// Aggregate per-day totals and daily peak across the displayed period.
-	periodTotal := 0
-	activeDays := 0
-	periodPeak := 0
-	for d := cal.firstDay; !d.After(cal.lastDay); d = d.AddDate(0, 0, 1) {
-		if d.After(today) {
-			break
-		}
-		v := metricValue(snapshot.Days[d.Format("2006-01-02")], metric)
-		if v > 0 {
-			periodTotal += v
-			activeDays++
-			if v > periodPeak {
-				periodPeak = v
+	peak, total, active := 0, 0, 0
+	for d := cal.firstDay; !d.After(cal.lastDay) && !d.After(today); d = d.AddDate(0, 0, 1) {
+		value := metricValue(snapshot.Days[d.Format("2006-01-02")], metric)
+		if value > 0 {
+			total += value
+			active++
+			if value > peak {
+				peak = value
 			}
 		}
 	}
-
-	titlePrefix := "近一年"
+	prefix := "近一年"
 	if *year > 0 {
-		titlePrefix = fmt.Sprintf("%d 年", *year)
+		prefix = fmt.Sprintf("%d 年", *year)
 	}
-	headerSummary := fmt.Sprintf("%s · %d %s（%d 个活跃日）", titlePrefix, periodTotal, metricUnit(metric), activeDays)
-
-	ui.Column(c).Padding(14).Gap(8).Background(palette.surface).Border(1, palette.border).Radius(10).Clip().Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, headerSummary).FontSize(14).Bold().TextColor(palette.ink)
+	spans := monthSpans(cal)
+	ui.Column(c).Padding(12).Gap(7).Background(palette.surface).Border(1, palette.border).Radius(9).Clip().Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.Text(c, fmt.Sprintf("%s · %d %s · %d 个活跃日", prefix, total, metricUnit(metric), active)).FontSize(13).Bold()
 			ui.Spacer(c)
-			ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-				for _, y := range years {
-					label := "近一年"
-					if y > 0 {
-						label = fmt.Sprintf("%d", y)
-					}
-					btn := ui.Button(c, label).Key(fmt.Sprintf("year-%d", y)).Padding(3, 9).Radius(12)
-					if *year == y {
-						btn = btn.Background(palette.ink).TextColor(palette.surface)
-					}
-					if btn.Clicked() {
-						*year = y
-						if y == 0 || y == today.Year() {
-							*selected = todayKey
-						} else {
-							*selected = latestActiveDayInYear(snapshot, y)
-						}
+			for _, value := range availableYears(snapshot, today) {
+				label := "近一年"
+				if value > 0 {
+					label = fmt.Sprintf("%d", value)
+				}
+				button := ui.Button(c, label).Key(fmt.Sprintf("year-%d", value)).Padding(3, 8).Radius(11)
+				if *year == value {
+					button = button.Background(palette.ink).TextColor(palette.surface)
+				}
+				if button.Clicked() {
+					*year = value
+					if value == 0 || value == today.Year() {
+						*selected = todayKey
+					} else {
+						*selected = latestActiveDayInYear(snapshot, value)
 					}
 				}
-			})
+			}
 		})
-
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(heatCellGap).Children(func() {
 			ui.Box(c).Width(heatLabelW).Height(12)
 			ui.Row(c).Gap(heatCellGap).Children(func() {
-				for idx, span := range spans {
-					w := float32(span.cols*heatCellSize + (span.cols-1)*heatCellGap)
-					label := span.label
-					if idx == 0 && span.cols < 2 {
-						label = ""
-					}
-					ui.Text(c, label).Width(w).SingleLine().FontSize(10).TextColor(palette.muted)
+				for _, span := range spans {
+					width := float32(span.cols*heatCellSize + (span.cols-1)*heatCellGap)
+					ui.Text(c, span.label).Width(width).SingleLine().FontSize(9).TextColor(palette.muted)
 				}
 			})
 		})
-
-		ui.Row(c).Gap(6).AlignItems(ui.Start).Children(func() {
-			ui.Column(c).Gap(heatCellGap).Width(heatLabelW).Children(func() {
+		ui.Row(c).Gap(heatCellGap).Children(func() {
+			ui.Column(c).Width(heatLabelW).Gap(heatCellGap).Children(func() {
 				for row := 0; row < 7; row++ {
 					label := ""
 					if row == 0 {
@@ -315,30 +244,19 @@ func heatmap(c *ui.Context, snapshot store.Snapshot, metric string, year *int, s
 			ui.Column(c).Gap(heatCellGap).Children(func() {
 				for row := 0; row < 7; row++ {
 					ui.Row(c).Gap(heatCellGap).Children(func() {
-						for column := 0; column < cal.weeks; column++ {
-							day := cal.gridStart.AddDate(0, 0, column*7+row)
+						for col := 0; col < cal.weeks; col++ {
+							day := cal.gridStart.AddDate(0, 0, col*7+row)
 							if day.Before(cal.firstDay) || day.After(cal.lastDay) {
 								ui.Box(c).Width(heatCellSize).Height(heatCellSize)
 								continue
 							}
 							key := day.Format("2006-01-02")
 							if day.After(today) {
-								ui.Box(c).Key(fmt.Sprintf("heat-fut-%d-%d", row, column)).
-									Width(heatCellSize).Height(heatCellSize).Radius(2).
-									Background(ui.RGB(245, 246, 248)).
-									Tooltip(fmt.Sprintf("%s（%s）· 尚未到来", key, weekdayName(day)))
+								ui.Box(c).Width(heatCellSize).Height(heatCellSize).Radius(2).Background(ui.RGB(245, 246, 248))
 								continue
 							}
 							stats := snapshot.Days[key]
-							value := metricValue(stats, metric)
-							lvl := scaledDayLevel(value, periodPeak)
-							cell := ui.ButtonBase(c).Key(fmt.Sprintf("heat-%d-%d", row, column)).
-								Width(heatCellSize).Height(heatCellSize).Radius(2).
-								Cursor(ui.CursorPointer).
-								Background(heatColor(metric, lvl)).
-								Label(key).
-								Tooltip(fmt.Sprintf("%s（%s）· 击键 %d（估算 %d 字）· Voxt %d 字（%d 秒）· 快捷键 %d 次",
-									key, weekdayName(day), stats.Keyboard, stats.Estimated, stats.Voice, stats.AudioMS/1000, stats.Shortcuts))
+							cell := ui.ButtonBase(c).Key(fmt.Sprintf("heat-%d-%d", row, col)).Width(heatCellSize).Height(heatCellSize).Radius(2).Background(heatColor(metric, scaledDayLevel(metricValue(stats, metric), peak))).Label(key).Tooltip(formatDaySummary(key, snapshot))
 							if key == *selected {
 								cell = cell.Border(2, palette.ink)
 							} else if cell.Hovered() {
@@ -352,40 +270,31 @@ func heatmap(c *ui.Context, snapshot store.Snapshot, metric string, year *int, s
 				}
 			})
 		})
-
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, formatDaySummary(*selected, snapshot)).FontSize(11).TextColor(palette.secondary)
-			if *selected != todayKey {
-				if ui.Button(c, "回到今天").Padding(2, 8).Radius(10).Clicked() {
-					*selected = todayKey
-					if *year > 0 && *year != today.Year() {
-						*year = 0
-					}
-				}
+		ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, formatDaySummary(*selected, snapshot)).FontSize(10).TextColor(palette.secondary)
+			if *selected != todayKey && ui.Button(c, "回到今天").Padding(2, 7).Radius(10).Clicked() {
+				*selected, *year = todayKey, 0
 			}
 			ui.Spacer(c)
-			ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "少").FontSize(10).TextColor(palette.muted)
-				for level := 0; level < 5; level++ {
-					ui.Box(c).Width(10).Height(10).Radius(2).Background(heatColor(metric, level))
-				}
-				ui.Text(c, "多").FontSize(10).TextColor(palette.muted)
-			})
+			ui.Text(c, "少").FontSize(9).TextColor(palette.muted)
+			for level := 0; level < 5; level++ {
+				ui.Box(c).Width(9).Height(9).Radius(2).Background(heatColor(metric, level))
+			}
+			ui.Text(c, "多").FontSize(9).TextColor(palette.muted)
 		})
 	})
 }
 
 func latestActiveDayInYear(snapshot store.Snapshot, year int) string {
-	prefix := fmt.Sprintf("%04d-", year)
-	var matches []string
-	for date, day := range snapshot.Days {
-		if len(date) >= 5 && date[:5] == prefix && (day.Keyboard > 0 || day.Voice > 0 || day.Shortcuts > 0) {
-			matches = append(matches, date)
+	var dates []string
+	for date, stats := range snapshot.Days {
+		if len(date) >= 5 && date[:5] == fmt.Sprintf("%04d-", year) && metricValue(stats, "写作产出") > 0 {
+			dates = append(dates, date)
 		}
 	}
-	if len(matches) == 0 {
+	if len(dates) == 0 {
 		return fmt.Sprintf("%04d-01-01", year)
 	}
-	sort.Strings(matches)
-	return matches[len(matches)-1]
+	sort.Strings(dates)
+	return dates[len(dates)-1]
 }

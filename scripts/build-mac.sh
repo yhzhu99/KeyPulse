@@ -10,7 +10,10 @@ sign_args=()
 if [[ -n "${KEYPULSE_CODESIGN_IDENTITY:-}" ]]; then
   sign_args=(-sign "$KEYPULSE_CODESIGN_IDENTITY")
 elif command -v security >/dev/null 2>&1; then
-  identity="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/valid identities found/{next} /CSSMERR|0 valid identities/{next} /^[[:space:]]*[0-9]+\)/ {print $2; exit}')"
+  identity="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/^[[:space:]]*[0-9]+\)/ && /KeyPulse Local Codesign/ {print $2; exit}')"
+  if [[ -z "$identity" ]]; then
+    identity="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/^[[:space:]]*[0-9]+\)/ {print $2; exit}')"
+  fi
   if [[ -n "$identity" ]]; then
     sign_args=(-sign "$identity")
   fi

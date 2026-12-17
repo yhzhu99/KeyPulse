@@ -8,40 +8,59 @@ import (
 	"sort"
 	"sync"
 	"time"
-	"unicode"
 )
 
-// DayStats stores aggregate counts only. Raw keyboard and transcript content never enters it.
+const CurrentVersion = 2
+
 type DayStats struct {
-	Keyboard       int            `json:"keyboard"`
-	Estimated      int            `json:"estimated"`
-	Voice          int            `json:"voice"`
-	AudioMS        int64          `json:"audio_ms"`
+	Keystrokes     int            `json:"keystrokes"`
 	Shortcuts      int            `json:"shortcuts"`
+	RimeZh         int            `json:"rime_zh"`
+	KeyEnWords     int            `json:"key_en_words"`
+	VoiceZh        int            `json:"voice_zh"`
+	VoiceEnWords   int            `json:"voice_en_words"`
+	AudioMS        int64          `json:"audio_ms"`
 	Hours          [24]HourStats  `json:"hours"`
 	ShortcutCounts map[string]int `json:"shortcut_counts,omitempty"`
 }
 
 type HourStats struct {
-	Keyboard  int `json:"keyboard"`
-	Estimated int `json:"estimated"`
-	Voice     int `json:"voice"`
-	Shortcuts int `json:"shortcuts"`
+	Keystrokes   int   `json:"keystrokes"`
+	Shortcuts    int   `json:"shortcuts"`
+	RimeZh       int   `json:"rime_zh"`
+	KeyEnWords   int   `json:"key_en_words"`
+	VoiceZh      int   `json:"voice_zh"`
+	VoiceEnWords int   `json:"voice_en_words"`
+	AudioMS      int64 `json:"audio_ms"`
 }
+
+func (d DayStats) ZhTotal() int       { return d.RimeZh + d.VoiceZh }
+func (d DayStats) EnWordsTotal() int  { return d.KeyEnWords + d.VoiceEnWords }
+func (d DayStats) OutputTotal() int   { return d.ZhTotal() + d.EnWordsTotal() }
+func (d DayStats) VoiceTotal() int    { return d.VoiceZh + d.VoiceEnWords }
+func (h HourStats) ZhTotal() int      { return h.RimeZh + h.VoiceZh }
+func (h HourStats) EnWordsTotal() int { return h.KeyEnWords + h.VoiceEnWords }
+func (h HourStats) OutputTotal() int  { return h.ZhTotal() + h.EnWordsTotal() }
+func (h HourStats) VoiceTotal() int   { return h.VoiceZh + h.VoiceEnWords }
 
 type AppStats struct {
-	Keyboard int `json:"keyboard"`
-	Voice    int `json:"voice"`
+	Keystrokes   int `json:"keystrokes"`
+	ZhChars      int `json:"zh_chars"`
+	EnWords      int `json:"en_words"`
+	VoiceZh      int `json:"voice_zh"`
+	VoiceEnWords int `json:"voice_en_words"`
 }
 
+func (a AppStats) OutputTotal() int { return a.ZhChars + a.EnWords + a.VoiceZh + a.VoiceEnWords }
+
 type Snapshot struct {
+	Version   int                 `json:"version"`
 	Days      map[string]DayStats `json:"days"`
 	Shortcuts map[string]int      `json:"shortcuts"`
 	Apps      map[string]AppStats `json:"apps"`
 	VoxtIDs   map[string]bool     `json:"voxt_ids"`
 }
 
-// Store is an in-memory aggregate with atomic, debounced JSON persistence.
 type Store struct {
 	mu         sync.RWMutex
 	persistMu  sync.Mutex
@@ -56,27 +75,34 @@ func New(path string) (*Store, error) {
 	if path == "" {
 		path = DefaultPath()
 	}
-	store := &Store{
-		path: path,
-		data: Snapshot{
-			Days:      make(map[string]DayStats),
-			Shortcuts: make(map[string]int),
-			Apps:      make(map[string]AppStats),
-			VoxtIDs:   make(map[string]bool),
-		},
-	}
+	s := &Store{path: path, data: Snapshot{Version: CurrentVersion, Days: map[string]DayStats{}, Shortcuts: map[string]int{}, Apps: map[string]AppStats{}, VoxtIDs: map[string]bool{}}}
 	contents, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return store, nil
+		return s, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(contents, &store.data); err != nil {
+	var versionProbe struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(contents, &versionProbe); err != nil {
 		return nil, err
 	}
-	store.ensureMaps()
-	return store, nil
+	if versionProbe.Version < CurrentVersion {
+		var legacy legacySnapshot
+		if err := json.Unmarshal(contents, &legacy); err != nil {
+			return nil, err
+		}
+		s.data = migrateLegacy(legacy)
+		s.dirty = true
+		return s, nil
+	}
+	if err := json.Unmarshal(contents, &s.data); err != nil {
+		return nil, err
+	}
+	s.migrate()
+	return s, nil
 }
 
 func DefaultPath() string {
@@ -84,22 +110,27 @@ func DefaultPath() string {
 	return filepath.Join(home, "Library", "Application Support", "KeyPulse", "stats.json")
 }
 
-func (s *Store) ensureMaps() {
+func (s *Store) migrate() {
 	if s.data.Days == nil {
-		s.data.Days = make(map[string]DayStats)
+		s.data.Days = map[string]DayStats{}
 	}
 	if s.data.Shortcuts == nil {
-		s.data.Shortcuts = make(map[string]int)
+		s.data.Shortcuts = map[string]int{}
 	}
 	if s.data.Apps == nil {
-		s.data.Apps = make(map[string]AppStats)
+		s.data.Apps = map[string]AppStats{}
 	}
 	if s.data.VoxtIDs == nil {
-		s.data.VoxtIDs = make(map[string]bool)
+		s.data.VoxtIDs = map[string]bool{}
+	}
+	if s.data.Version < 2 {
+		// Legacy JSON is decoded through the compatibility fields below.
+		s.data.VoxtIDs = map[string]bool{}
+		s.data.Version = CurrentVersion
 	}
 	for date, day := range s.data.Days {
 		if day.ShortcutCounts == nil {
-			day.ShortcutCounts = make(map[string]int)
+			day.ShortcutCounts = map[string]int{}
 			s.data.Days[date] = day
 		}
 	}
@@ -114,15 +145,12 @@ func (s *Store) markDirtyLocked() {
 	}
 	s.timer.Reset(2500 * time.Millisecond)
 }
-
-// Save explicitly persists the current aggregate, even when it is not dirty.
 func (s *Store) Save() error {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	s.mu.RLock()
 	contents, err := json.MarshalIndent(s.data, "", "  ")
-	path := s.path
-	generation := s.generation
+	path, generation := s.path, s.generation
 	s.mu.RUnlock()
 	if err != nil {
 		return err
@@ -137,8 +165,6 @@ func (s *Store) Save() error {
 	s.mu.Unlock()
 	return nil
 }
-
-// Flush writes only when the aggregate changed since the previous flush.
 func (s *Store) Flush() error {
 	s.mu.RLock()
 	dirty := s.dirty
@@ -148,7 +174,6 @@ func (s *Store) Flush() error {
 	}
 	return s.Save()
 }
-
 func (s *Store) Close() error {
 	s.mu.Lock()
 	if s.timer != nil {
@@ -157,51 +182,83 @@ func (s *Store) Close() error {
 	s.mu.Unlock()
 	return s.Flush()
 }
-
 func writeAtomic(path string, contents []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
-	temporary := path + ".tmp"
-	if err := os.WriteFile(temporary, contents, 0600); err != nil {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, contents, 0600); err != nil {
 		return err
 	}
-	return os.Rename(temporary, path)
+	return os.Rename(tmp, path)
+}
+func dateHour(at time.Time) (string, int) { at = at.Local(); return at.Format("2006-01-02"), at.Hour() }
+
+type legacyHour struct {
+	Keyboard  int   `json:"keyboard"`
+	Estimated int   `json:"estimated"`
+	Voice     int   `json:"voice"`
+	AudioMS   int64 `json:"audio_ms"`
+	Shortcuts int   `json:"shortcuts"`
+}
+type legacyDay struct {
+	Keyboard       int            `json:"keyboard"`
+	Estimated      int            `json:"estimated"`
+	Voice          int            `json:"voice"`
+	AudioMS        int64          `json:"audio_ms"`
+	Shortcuts      int            `json:"shortcuts"`
+	Hours          [24]legacyHour `json:"hours"`
+	ShortcutCounts map[string]int `json:"shortcut_counts"`
+}
+type legacySnapshot struct {
+	Days      map[string]legacyDay                     `json:"days"`
+	Shortcuts map[string]int                           `json:"shortcuts"`
+	Apps      map[string]struct{ Keyboard, Voice int } `json:"apps"`
 }
 
-func dateHour(at time.Time) (string, int) {
-	at = at.Local()
-	return at.Format("2006-01-02"), at.Hour()
+func migrateLegacy(legacy legacySnapshot) Snapshot {
+	out := Snapshot{Version: CurrentVersion, Days: map[string]DayStats{}, Shortcuts: map[string]int{}, Apps: map[string]AppStats{}, VoxtIDs: map[string]bool{}}
+	for date, old := range legacy.Days {
+		d := DayStats{Keystrokes: old.Keyboard, Shortcuts: old.Shortcuts, ShortcutCounts: old.ShortcutCounts}
+		for i, h := range old.Hours {
+			d.Hours[i] = HourStats{Keystrokes: h.Keyboard, Shortcuts: h.Shortcuts}
+		}
+		out.Days[date] = d
+	}
+	for k, v := range legacy.Shortcuts {
+		out.Shortcuts[k] = v
+	}
+	for k, v := range legacy.Apps {
+		out.Apps[k] = AppStats{Keystrokes: v.Keyboard}
+	}
+	return out
 }
-
-func (s *Store) AddKeyboard(at time.Time, app string, estimated int) error {
-	date, hour := dateHour(at)
+func (s *Store) AddKeyboard(at time.Time, app string, _ int) error { return s.AddKeystroke(at, app) }
+func (s *Store) AddKeystroke(at time.Time, app string) error {
+	date, h := dateHour(at)
 	s.mu.Lock()
-	day := s.data.Days[date]
-	day.Keyboard++
-	day.Estimated += estimated
-	day.Hours[hour].Keyboard++
-	day.Hours[hour].Estimated += estimated
-	s.data.Days[date] = day
-	application := s.data.Apps[app]
-	application.Keyboard++
-	s.data.Apps[app] = application
+	d := s.data.Days[date]
+	d.Keystrokes++
+	d.Hours[h].Keystrokes++
+	s.data.Days[date] = d
+	a := s.data.Apps[app]
+	a.Keystrokes++
+	s.data.Apps[app] = a
 	s.markDirtyLocked()
 	s.mu.Unlock()
 	return nil
 }
-
 func (s *Store) AddShortcut(at time.Time, app, shortcut string) error {
-	date, hour := dateHour(at)
+	date, h := dateHour(at)
 	s.mu.Lock()
-	day := s.data.Days[date]
-	if day.ShortcutCounts == nil {
-		day.ShortcutCounts = make(map[string]int)
+	d := s.data.Days[date]
+	if d.ShortcutCounts == nil {
+		d.ShortcutCounts = map[string]int{}
 	}
-	day.Shortcuts++
-	day.Hours[hour].Shortcuts++
-	day.ShortcutCounts[shortcut]++
-	s.data.Days[date] = day
+	d.Shortcuts++
+	d.Hours[h].Shortcuts++
+	d.ShortcutCounts[shortcut]++
+	s.data.Days[date] = d
 	s.data.Shortcuts[shortcut]++
 	if app != "" {
 		s.data.Apps[app] = s.data.Apps[app]
@@ -210,119 +267,116 @@ func (s *Store) AddShortcut(at time.Time, app, shortcut string) error {
 	s.mu.Unlock()
 	return nil
 }
-
+func (s *Store) AddRimeCommit(at time.Time, app string, zh, enWords, enChars int) error {
+	date, h := dateHour(at)
+	s.mu.Lock()
+	d := s.data.Days[date]
+	d.RimeZh += zh
+	d.KeyEnWords += enWords
+	d.Hours[h].RimeZh += zh
+	d.Hours[h].KeyEnWords += enWords
+	s.data.Days[date] = d
+	a := s.data.Apps[app]
+	a.ZhChars += zh
+	a.EnWords += enWords
+	s.data.Apps[app] = a
+	s.markDirtyLocked()
+	s.mu.Unlock()
+	return nil
+}
+func (s *Store) AddDirectCJK(at time.Time, app string, count int) error {
+	return s.AddRimeCommit(at, app, count, 0, 0)
+}
 func (s *Store) AddVoice(id string, at time.Time, app string, chars int, audioMS int64) (bool, error) {
+	return s.AddVoiceCounts(id, at, app, TextCounts{ZhChars: chars}, audioMS)
+}
+func (s *Store) AddVoiceCounts(id string, at time.Time, app string, counts TextCounts, audioMS int64) (bool, error) {
 	s.mu.Lock()
 	if s.data.VoxtIDs[id] {
 		s.mu.Unlock()
 		return false, nil
 	}
 	s.data.VoxtIDs[id] = true
-	date, hour := dateHour(at)
-	day := s.data.Days[date]
-	day.Voice += chars
-	day.AudioMS += audioMS
-	day.Hours[hour].Voice += chars
-	s.data.Days[date] = day
-	application := s.data.Apps[app]
-	application.Voice += chars
-	s.data.Apps[app] = application
+	date, h := dateHour(at)
+	d := s.data.Days[date]
+	d.VoiceZh += counts.ZhChars
+	d.VoiceEnWords += counts.EnWords
+	d.AudioMS += audioMS
+	d.Hours[h].VoiceZh += counts.ZhChars
+	d.Hours[h].VoiceEnWords += counts.EnWords
+	d.Hours[h].AudioMS += audioMS
+	s.data.Days[date] = d
+	a := s.data.Apps[app]
+	a.VoiceZh += counts.ZhChars
+	a.VoiceEnWords += counts.EnWords
+	s.data.Apps[app] = a
 	s.markDirtyLocked()
 	s.mu.Unlock()
 	return true, nil
 }
 
-func (s *Store) Snapshot() Snapshot {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return cloneSnapshot(s.data)
-}
-
 func cloneSnapshot(source Snapshot) Snapshot {
-	target := Snapshot{
-		Days:      make(map[string]DayStats, len(source.Days)),
-		Shortcuts: make(map[string]int, len(source.Shortcuts)),
-		Apps:      make(map[string]AppStats, len(source.Apps)),
-		VoxtIDs:   make(map[string]bool, len(source.VoxtIDs)),
-	}
+	target := Snapshot{Version: source.Version, Days: map[string]DayStats{}, Shortcuts: map[string]int{}, Apps: map[string]AppStats{}, VoxtIDs: map[string]bool{}}
 	for date, day := range source.Days {
 		copyDay := day
-		copyDay.ShortcutCounts = make(map[string]int, len(day.ShortcutCounts))
-		for shortcut, count := range day.ShortcutCounts {
-			copyDay.ShortcutCounts[shortcut] = count
+		copyDay.ShortcutCounts = map[string]int{}
+		for k, v := range day.ShortcutCounts {
+			copyDay.ShortcutCounts[k] = v
 		}
 		target.Days[date] = copyDay
 	}
-	for shortcut, count := range source.Shortcuts {
-		target.Shortcuts[shortcut] = count
+	for k, v := range source.Shortcuts {
+		target.Shortcuts[k] = v
 	}
-	for app, stats := range source.Apps {
-		target.Apps[app] = stats
+	for k, v := range source.Apps {
+		target.Apps[k] = v
 	}
-	for id, seen := range source.VoxtIDs {
-		target.VoxtIDs[id] = seen
+	for k, v := range source.VoxtIDs {
+		target.VoxtIDs[k] = v
 	}
 	return target
 }
-
+func (s *Store) Snapshot() Snapshot { s.mu.RLock(); defer s.mu.RUnlock(); return cloneSnapshot(s.data) }
 func (s *Store) Dates() []string {
-	snapshot := s.Snapshot()
-	dates := make([]string, 0, len(snapshot.Days))
-	for date := range snapshot.Days {
-		dates = append(dates, date)
+	snap := s.Snapshot()
+	out := make([]string, 0, len(snap.Days))
+	for d := range snap.Days {
+		out = append(out, d)
 	}
-	sort.Strings(dates)
-	return dates
+	sort.Strings(out)
+	return out
 }
-
-func dayActive(day DayStats) bool {
-	return day.Keyboard > 0 || day.Estimated > 0 || day.Voice > 0 || day.Shortcuts > 0
-}
-
-// Streak starts at yesterday when today has no activity.
+func dayActive(d DayStats) bool { return d.Keystrokes > 0 || d.Shortcuts > 0 || d.OutputTotal() > 0 }
 func (s *Store) Streak(now time.Time) int {
-	snapshot := s.Snapshot()
+	snap := s.Snapshot()
 	day := now.Local()
-	if !dayActive(snapshot.Days[day.Format("2006-01-02")]) {
+	if !dayActive(snap.Days[day.Format("2006-01-02")]) {
 		day = day.AddDate(0, 0, -1)
 	}
-	streak := 0
-	for dayActive(snapshot.Days[day.Format("2006-01-02")]) {
-		streak++
+	n := 0
+	for dayActive(snap.Days[day.Format("2006-01-02")]) {
+		n++
 		day = day.AddDate(0, 0, -1)
 	}
-	return streak
+	return n
 }
-
 func (s *Store) MostUsedShortcut(date string) (string, int) {
-	day := s.Snapshot().Days[date]
+	d := s.Snapshot().Days[date]
 	best := ""
-	count := 0
-	for shortcut, value := range day.ShortcutCounts {
-		if value > count || (value == count && shortcut < best) {
-			best, count = shortcut, value
+	n := 0
+	for k, v := range d.ShortcutCounts {
+		if v > n || (v == n && k < best) {
+			best, n = k, v
 		}
 	}
-	return best, count
+	return best, n
 }
-
 func (s *Store) DayComparison(date string) (DayStats, DayStats) {
-	snapshot := s.Snapshot()
-	at, err := time.ParseInLocation("2006-01-02", date, time.Local)
-	if err != nil {
-		return snapshot.Days[date], DayStats{}
+	snap := s.Snapshot()
+	at, e := time.ParseInLocation("2006-01-02", date, time.Local)
+	if e != nil {
+		return snap.Days[date], DayStats{}
 	}
-	return snapshot.Days[date], snapshot.Days[at.AddDate(0, 0, -1).Format("2006-01-02")]
+	return snap.Days[date], snap.Days[at.AddDate(0, 0, -1).Format("2006-01-02")]
 }
-
-func UnicodeCount(text string) int {
-	count := 0
-	for _, r := range text {
-		if !unicode.IsSpace(r) {
-			count++
-		}
-	}
-	return count
-}
-
 func (s *Store) Path() string { return s.path }

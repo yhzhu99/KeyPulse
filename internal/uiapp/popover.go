@@ -8,115 +8,132 @@ import (
 	"github.com/yhzhu99/KeyPulse/internal/store"
 )
 
-// PopoverView is the compact menu-bar summary. It deliberately shares Store
-// and the same native widgets as the full dashboard.
 type PopoverView struct {
 	Store           *store.Store
 	Permission      func() bool
+	KeyboardStatus  func() string
+	RimeStatus      func() string
+	VoxtStatus      func() string
 	OpenPermissions func()
+	Restart         func()
 	OpenDashboard   func()
 	Paused          func() bool
 	OnPause         func()
 	OnSync          func() (string, error)
 	OnQuit          func()
+	ShowTitle       func() bool
+	SetShowTitle    func(bool)
 	SyncMessage     string
 }
 
-func (popover *PopoverView) View(c *ui.Context) {
-	todayKey := time.Now().Format("2006-01-02")
-	today, yesterday := popover.Store.DayComparison(todayKey)
-	mostUsed, mostUsedCount := popover.Store.MostUsedShortcut(todayKey)
-	ui.Scroll(c).Fill().Background(palette.surface).Children(func() {
-		ui.Column(c).Padding(16).Gap(10).Radius(12).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Children(func() {
-				ui.Column(c).Gap(2).Children(func() {
-					ui.Text(c, "KeyPulse").FontSize(18).Bold().TextColor(palette.ink)
-					ui.Text(c, "实时输入节奏").FontSize(10).TextColor(palette.muted)
-				})
-				ui.Spacer(c)
-				status := "监听中"
-				if popover.Paused != nil && popover.Paused() {
-					status = "已暂停"
-				} else if popover.Permission != nil && popover.Permission() {
-					status = "需输入监控权限"
-				}
-				ui.Badge(c, status).FontSize(10)
-			})
-			ui.Row(c).Gap(8).Children(func() {
-				popover.metricCard(c, "物理击键", fmt.Sprintf("%d", today.Keyboard), fmt.Sprintf("较昨日 %s", comparison(today.Keyboard, yesterday.Keyboard)))
-				popover.metricCard(c, "键盘估算字数", fmt.Sprintf("%d", today.Estimated), "中文与英文估算")
-			})
-			ui.Row(c).Gap(8).Children(func() {
-				popover.metricCard(c, "Voxt 语音", fmt.Sprintf("%d 字", today.Voice), fmt.Sprintf("%s · %d 字/分", voiceDuration(today.AudioMS), wordsPerMinute(today.Voice, today.AudioMS)))
-				best := "暂无"
-				if mostUsed != "" {
-					best = fmt.Sprintf("%s · %d 次", mostUsed, mostUsedCount)
-				}
-				popover.metricCard(c, "快捷键", fmt.Sprintf("%d 次", today.Shortcuts), best)
-			})
-			ui.Column(c).Gap(4).Children(func() {
-				ui.Text(c, "今日活跃").FontSize(11).Bold().TextColor(palette.secondary)
-				popover.miniHours(c, today)
-				ui.Text(c, fmt.Sprintf("连续活跃 %d 天", popover.Store.Streak(time.Now()))).FontSize(11).TextColor(palette.secondary)
-			})
-			if popover.Permission != nil && popover.Permission() {
-				ui.Row(c).Padding(8).Gap(6).Background(ui.RGB(255, 248, 235)).Radius(7).Children(func() {
-					ui.Text(c, "升级后仍显示已授权？请取消勾选、重新勾选并重启。").FontSize(10).Grow(1).TextColor(palette.secondary)
-					if ui.Button(c, "打开设置并重检").Clicked() && popover.OpenPermissions != nil {
-						popover.OpenPermissions()
-					}
-				})
+func (p *PopoverView) View(c *ui.Context) {
+	key := time.Now().Format("2006-01-02")
+	today, yesterday := p.Store.DayComparison(key)
+	shortcut, count := p.Store.MostUsedShortcut(key)
+	ui.Column(c).Padding(14).Gap(8).Background(palette.surface).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
+			ui.Text(c, "KeyPulse").FontSize(18).Bold()
+			ui.Spacer(c)
+			popoverStatus(c, "键盘", p.KeyboardStatus)
+			popoverStatus(c, "Rime", p.RimeStatus)
+			popoverStatus(c, "Voxt", p.VoxtStatus)
+		})
+		ui.Row(c).Gap(7).Children(func() {
+			p.metricCard(c, "今日中文", fmt.Sprintf("%d 字", today.ZhTotal()), fmt.Sprintf("Rime %d · 语音 %d", today.RimeZh, today.VoiceZh))
+			p.metricCard(c, "今日英文", fmt.Sprintf("%d 词", today.EnWordsTotal()), fmt.Sprintf("键盘 %d · 语音 %d", today.KeyEnWords, today.VoiceEnWords))
+		})
+		ui.Row(c).Gap(7).Children(func() {
+			p.metricCard(c, "物理击键", fmt.Sprintf("%d 次", today.Keystrokes), fmt.Sprintf("较昨日 %s", yesterdayComparison(today.Keystrokes, yesterday.Keystrokes)))
+			best := "暂无"
+			if shortcut != "" {
+				best = fmt.Sprintf("最常用 %s · %d", shortcut, count)
 			}
-			if ui.PrimaryButton(c, "打开完整面板").FillWidth().Clicked() && popover.OpenDashboard != nil {
-				popover.OpenDashboard()
-			}
-			ui.Row(c).Gap(6).Children(func() {
-				if ui.Button(c, "暂停/恢复").Grow(1).Clicked() && popover.OnPause != nil {
-					popover.OnPause()
+			p.metricCard(c, "快捷键", fmt.Sprintf("%d 次", today.Shortcuts), best)
+		})
+		ui.Column(c).Gap(3).Children(func() {
+			ui.Text(c, "今日活跃").FontSize(11).Bold()
+			p.miniHours(c, today)
+			ui.Text(c, fmt.Sprintf("连续活跃 %d 天", p.Store.Streak(time.Now()))).FontSize(10).TextColor(palette.secondary)
+		})
+		if p.Permission != nil && p.Permission() {
+			ui.Row(c).Padding(7).Gap(5).Background(ui.RGB(255, 248, 235)).Radius(7).Children(func() {
+				ui.Text(c, "需要输入监控权限").Grow(1).FontSize(10)
+				if ui.Button(c, "打开设置").Clicked() && p.OpenPermissions != nil {
+					p.OpenPermissions()
 				}
-				if ui.Button(c, "同步 Voxt").Grow(1).Clicked() && popover.OnSync != nil {
-					message, err := popover.OnSync()
-					if err != nil {
-						popover.SyncMessage = "同步失败"
-					} else {
-						popover.SyncMessage = message
-					}
-				}
-				if ui.Button(c, "退出").Grow(1).Clicked() && popover.OnQuit != nil {
-					popover.OnQuit()
+				if ui.Button(c, "重启应用").Clicked() && p.Restart != nil {
+					p.Restart()
 				}
 			})
-			if popover.SyncMessage != "" {
-				ui.Text(c, popover.SyncMessage).FontSize(10).TextColor(palette.muted)
+		}
+		if ui.PrimaryButton(c, "打开完整面板").FillWidth().Clicked() && p.OpenDashboard != nil {
+			p.OpenDashboard()
+		}
+		ui.Row(c).Gap(5).Children(func() {
+			pauseLabel := "暂停"
+			if p.Paused != nil && p.Paused() {
+				pauseLabel = "恢复"
+			}
+			if ui.Button(c, pauseLabel).Grow(1).Clicked() && p.OnPause != nil {
+				p.OnPause()
+			}
+			if ui.Button(c, "同步").Grow(1).Clicked() && p.OnSync != nil {
+				p.SyncMessage, _ = p.OnSync()
+			}
+			show := true
+			if p.ShowTitle != nil {
+				show = p.ShowTitle()
+			}
+			label := "顶栏开"
+			if !show {
+				label = "顶栏关"
+			}
+			if ui.Button(c, label).Grow(1).Clicked() && p.SetShowTitle != nil {
+				p.SetShowTitle(!show)
+			}
+			if ui.Button(c, "退出").Grow(1).Clicked() && p.OnQuit != nil {
+				p.OnQuit()
 			}
 		})
+		if p.SyncMessage != "" {
+			ui.Text(c, p.SyncMessage).FontSize(9).TextColor(palette.muted)
+		}
 	})
 }
+func popoverStatus(c *ui.Context, name string, status func() string) {
+	value := "正常"
+	if status != nil && status() != "" {
+		value = status()
+	}
+	ui.Badge(c, name+" · "+value).FontSize(9).TextColor(statusColor(value))
+}
 
-func (popover *PopoverView) metricCard(c *ui.Context, title, value, detail string) {
+func (p *PopoverView) metricCard(c *ui.Context, title, value, detail string) {
 	ui.Column(c).Grow(1).Padding(8).Gap(3).Background(palette.canvas).Radius(8).Children(func() {
 		ui.Text(c, title).FontSize(10).TextColor(palette.secondary)
-		ui.Text(c, value).FontSize(17).Bold().TextColor(palette.ink)
+		ui.Text(c, value).FontSize(17).Bold()
 		ui.Text(c, detail).FontSize(9).TextColor(palette.muted)
 	})
 }
-
-func (popover *PopoverView) miniHours(c *ui.Context, day store.DayStats) {
+func (p *PopoverView) miniHours(c *ui.Context, day store.DayStats) {
 	peak := 1
-	for _, hour := range day.Hours {
-		value := hour.Keyboard + hour.Voice + hour.Shortcuts
-		if value > peak {
-			peak = value
+	for _, h := range day.Hours {
+		if h.OutputTotal() > peak {
+			peak = h.OutputTotal()
 		}
 	}
-	ui.Row(c).Gap(2).Height(42).AlignItems(ui.End).Children(func() {
-		for hour, stats := range day.Hours {
-			value := stats.Keyboard + stats.Voice + stats.Shortcuts
-			height := float32(value) / float32(peak) * 30
-			if value > 0 && height < 2 {
+	ui.Row(c).Gap(2).Height(34).AlignItems(ui.End).Children(func() {
+		for hour, h := range day.Hours {
+			v := h.OutputTotal()
+			if v == 0 {
+				ui.Box(c).Grow(1).Height(2).Background(ui.RGB(229, 231, 235)).Radius(1).Tooltip(fmt.Sprintf("%02d 时 · %d 字词", hour, v))
+				continue
+			}
+			height := float32(v) / float32(peak) * 25
+			if height < 2 {
 				height = 2
 			}
-			ui.Box(c).Grow(1).Height(height).Background(palette.emerald).Radius(2).Tooltip(fmt.Sprintf("%02d 时 · %d", hour, value))
+			ui.Box(c).Grow(1).Height(height).Background(palette.emerald).Radius(2).Tooltip(fmt.Sprintf("%02d 时 · %d 字词", hour, v))
 		}
 	})
 }
