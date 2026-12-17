@@ -44,6 +44,7 @@ type runtimeApp struct {
 	quitting         atomic.Bool
 	stopPoll         chan struct{}
 	voxtSignature    voxt.FileSignature
+	voxtPath         string
 	watcher          *rime.Watcher
 	voxtWatcher      *voxt.Watcher
 	voxtWatcherMu    sync.Mutex
@@ -153,7 +154,6 @@ func main() {
 	application.showTitle.Store(true)
 	application.dashboard = uiapp.New(statistics)
 	application.dashboard.OpenPermissions = collector.OpenPermissions
-	application.dashboard.OnSync = application.syncMessage
 	application.dashboard.Restart = application.restart
 	application.watcher = rime.NewWatcher("", func(at time.Time, app string, zh, enWords, enChars int) {
 		if application.collector != nil {
@@ -185,7 +185,7 @@ func main() {
 			return "未检测到"
 		}
 	}
-	application.dashboard.VoxtStatus = func() string { return "正常" }
+	application.dashboard.VoxtStatus = application.voxtStatus
 	application.dashboard.KeyboardStatus = func() string {
 		if application.collector.PermissionRequired() {
 			return "待授权"
@@ -277,25 +277,90 @@ func (sink eventSink) Shortcut(event collector.ShortcutEvent) {
 	}
 }
 
+func (application *runtimeApp) resolvedVoxtPath() string {
+	if application.voxtPath != "" {
+		return application.voxtPath
+	}
+	return voxt.DefaultPath()
+}
+
+func (application *runtimeApp) voxtStatus() string {
+	application.voxtWatcherMu.Lock()
+	watcher := application.voxtWatcher
+	application.voxtWatcherMu.Unlock()
+	if watcher != nil {
+		switch watcher.Status() {
+		case voxt.StatusWatching:
+			return "正常"
+		case voxt.StatusReady:
+			return "待连接"
+		default:
+			return "未检测到"
+		}
+	}
+	if voxt.Signature(application.resolvedVoxtPath()).DBExists {
+		return "待连接"
+	}
+	return "未检测到"
+}
+
 func (application *runtimeApp) syncVoxt() (voxt.Result, error) {
 	application.syncMu.Lock()
 	defer application.syncMu.Unlock()
-	syncer := voxt.New("")
-	signature := syncer.Signature()
-	result, err := syncer.Sync(context.Background(), application.statistics)
-	application.mu.Lock()
-	if err == nil {
-		application.voxtSignature = signature
+	syncer := voxt.New(application.resolvedVoxtPath())
+	var total voxt.Result
+	var lastErr error
+	// Bounded second pass catches any voice write that landed while the first
+	// read-only SQLite scan was in flight.
+	for attempt := 0; attempt < 2; attempt++ {
+		beforeSig := syncer.Signature()
+		result, err := syncer.Sync(context.Background(), application.statistics)
+		lastErr = err
+		if err != nil {
+			break
+		}
+		total.Rows = result.Rows
+		total.Added += result.Added
+		total.Characters += result.Characters
+		total.AudioMS += result.AudioMS
+		application.mu.Lock()
+		application.voxtSignature = beforeSig
+		application.mu.Unlock()
+		if syncer.Signature().Equal(beforeSig) {
+			break
+		}
 	}
-	application.mu.Unlock()
-	if result.Added > 0 {
+	if total.Added > 0 {
 		application.refresh(true)
 	}
-	return result, err
+	return total, lastErr
+}
+
+func (application *runtimeApp) syncVoxtIfChanged() {
+	if application.quitting.Load() || application.dashboard.IsPaused() {
+		return
+	}
+	signature := voxt.Signature(application.resolvedVoxtPath())
+	application.mu.RLock()
+	last := application.voxtSignature
+	application.mu.RUnlock()
+	if !signature.Equal(last) {
+		_, _ = application.syncVoxt()
+	}
+}
+
+func (application *runtimeApp) togglePaused() {
+	paused := !application.dashboard.IsPaused()
+	application.dashboard.SetPaused(paused)
+	if !paused {
+		go application.syncVoxtIfChanged()
+	}
+	application.refresh(true)
 }
 
 func (application *runtimeApp) startVoxtWatcher() {
-	watcher := voxt.NewWatcher("", application.onVoxtChanged)
+	path := application.resolvedVoxtPath()
+	watcher := voxt.NewWatcher(path, application.onVoxtChanged)
 	application.voxtWatcherMu.Lock()
 	old := application.voxtWatcher
 	application.voxtWatcher = watcher
@@ -304,10 +369,11 @@ func (application *runtimeApp) startVoxtWatcher() {
 		go old.Stop()
 	}
 	watcher.Start()
+	application.refresh(true)
 	application.mu.RLock()
 	last := application.voxtSignature
 	application.mu.RUnlock()
-	if !voxt.New("").Signature().Equal(last) {
+	if !voxt.Signature(path).Equal(last) {
 		go func() { _, _ = application.syncVoxt() }()
 	}
 }
@@ -323,25 +389,18 @@ func (application *runtimeApp) stopVoxtWatcher() {
 }
 
 func (application *runtimeApp) onVoxtChanged(signature voxt.FileSignature) {
-	if application.quitting.Load() || application.dashboard.IsPaused() {
+	if application.quitting.Load() {
 		return
 	}
-	application.mu.RLock()
-	last := application.voxtSignature
-	application.mu.RUnlock()
-	if signature.Equal(last) {
+	// Always refresh so live Header Voxt status reflects DB creation/removal.
+	application.refresh(false)
+	if application.dashboard.IsPaused() {
+		return
+	}
+	if !signature.DBExists {
 		return
 	}
 	_, _ = application.syncVoxt()
-}
-
-func (application *runtimeApp) syncMessage() (string, error) {
-	result, err := application.syncVoxt()
-	application.refresh(true)
-	if err != nil {
-		return "同步失败：" + err.Error(), err
-	}
-	return fmt.Sprintf("已同步 %d 条 Voxt 记录，新增 %d 条", result.Rows, result.Added), nil
 }
 
 func (application *runtimeApp) restart() {
@@ -439,11 +498,7 @@ func (application *runtimeApp) ready() {
 			application.showDashboard()
 		}},
 		{Label: "暂停/恢复统计", Click: func(*mygo.MenuItem, *mygo.Window) {
-			application.dashboard.SetPaused(!application.dashboard.IsPaused())
-			application.refresh(true)
-		}},
-		{Label: "立即同步 Voxt", Click: func(*mygo.MenuItem, *mygo.Window) {
-			_, _ = application.syncVoxt()
+			application.togglePaused()
 		}},
 		mygo.Separator(),
 		{Label: "退出 KeyPulse", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
@@ -548,13 +603,9 @@ func (application *runtimeApp) togglePopover() {
 		RimeStatus:      application.dashboard.RimeStatus,
 		VoxtStatus:      application.dashboard.VoxtStatus,
 		OpenDashboard:   application.showDashboard,
-		Paused:          func() bool { return application.dashboard.IsPaused() },
-		OnPause: func() {
-			application.dashboard.SetPaused(!application.dashboard.IsPaused())
-			application.refresh(true)
-		},
-		OnSync:    application.syncMessage,
-		OnQuit:    mygo.App.Quit,
+		Paused:  func() bool { return application.dashboard.IsPaused() },
+		OnPause: application.togglePaused,
+		OnQuit:  mygo.App.Quit,
 		ShowTitle: application.showTitle.Load,
 		SetShowTitle: func(value bool) {
 			application.showTitle.Store(value)
@@ -596,7 +647,14 @@ func (application *runtimeApp) togglePopover() {
 
 func (application *runtimeApp) voxtFallbackLoop() {
 	for {
-		timer := time.NewTimer(10 * time.Minute)
+		interval := 10 * time.Minute
+		application.voxtWatcherMu.Lock()
+		watcher := application.voxtWatcher
+		application.voxtWatcherMu.Unlock()
+		if watcher == nil || !watcher.Active() {
+			interval = 30 * time.Second
+		}
+		timer := time.NewTimer(interval)
 		select {
 		case <-timer.C:
 			application.voxtFallbackTick()
@@ -611,18 +669,12 @@ func (application *runtimeApp) voxtFallbackTick() {
 	if application.quitting.Load() {
 		return
 	}
-	signature := voxt.New("").Signature()
-	application.mu.RLock()
-	last := application.voxtSignature
-	application.mu.RUnlock()
-	if !signature.Equal(last) {
-		_, _ = application.syncVoxt()
-	}
+	application.syncVoxtIfChanged()
 	application.voxtWatcherMu.Lock()
 	watcher := application.voxtWatcher
 	application.voxtWatcherMu.Unlock()
 	if watcher == nil || !watcher.Active() {
-		dir := filepath.Dir(voxt.DefaultPath())
+		dir := filepath.Dir(application.resolvedVoxtPath())
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
 			application.startVoxtWatcher()
 		}

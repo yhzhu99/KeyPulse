@@ -19,11 +19,9 @@ type PopoverView struct {
 	OpenDashboard   func()
 	Paused          func() bool
 	OnPause         func()
-	OnSync          func() (string, error)
 	OnQuit          func()
 	ShowTitle       func() bool
 	SetShowTitle    func(bool)
-	SyncMessage     string
 }
 
 func (p *PopoverView) View(c *ui.Context) {
@@ -83,9 +81,6 @@ func (p *PopoverView) View(c *ui.Context) {
 			if ui.Button(c, pauseLabel).Grow(1).Clicked() && p.OnPause != nil {
 				p.OnPause()
 			}
-			if ui.Button(c, "同步").Grow(1).Clicked() && p.OnSync != nil {
-				p.SyncMessage, _ = p.OnSync()
-			}
 			show := true
 			if p.ShowTitle != nil {
 				show = p.ShowTitle()
@@ -101,9 +96,6 @@ func (p *PopoverView) View(c *ui.Context) {
 				p.OnQuit()
 			}
 		})
-		if p.SyncMessage != "" {
-			ui.Text(c, p.SyncMessage).FontSize(10).TextColor(palette.muted).SingleLine().Ellipsis("…")
-		}
 	})
 }
 

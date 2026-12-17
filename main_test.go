@@ -2,11 +2,16 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/yhzhu99/KeyPulse/internal/store"
+	"github.com/yhzhu99/KeyPulse/internal/uiapp"
 )
 
 func TestTrayTitle(t *testing.T) {
@@ -117,5 +122,75 @@ func TestRefreshSchedulerLeadingTrailingAndForce(t *testing.T) {
 	defer mu.Unlock()
 	if len(firings) != afterForce {
 		t.Fatalf("force request left a trailing refresh behind: %v", firings)
+	}
+}
+
+func TestVoxtStatusAndResumeCatchUpSync(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("SQLite WAL sync is macOS-specific")
+	}
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "voxtnew.db")
+	st, err := store.New(filepath.Join(t.TempDir(), "stats.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &runtimeApp{
+		statistics: st,
+		dashboard:  uiapp.New(st),
+		voxtPath:   dbPath,
+	}
+	app.refreshScheduler = newRefreshScheduler(20*time.Millisecond, func() {})
+	defer app.refreshScheduler.Stop()
+
+	// Before DB exists, status must report 未检测到 (never hardcoded 正常).
+	if got := app.voxtStatus(); got != "未检测到" {
+		t.Fatalf("missing db voxtStatus = %q, want 未检测到", got)
+	}
+
+	initSQL := `PRAGMA journal_mode=WAL;
+CREATE TABLE history (id TEXT, created_at INTEGER, app_name TEXT, app_bundle TEXT, result TEXT, raw_text TEXT, audio_ms INTEGER, status TEXT);`
+	if out, err := exec.Command("sqlite3", dbPath, initSQL).CombinedOutput(); err != nil {
+		t.Fatalf("init db: %v: %s", err, out)
+	}
+	app.startVoxtWatcher()
+	defer app.stopVoxtWatcher()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for app.voxtStatus() != "正常" && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := app.voxtStatus(); got != "正常" {
+		t.Fatalf("active watcher voxtStatus = %q, want 正常", got)
+	}
+
+	// Pause tracking, write a new voice record while paused -> must NOT sync yet.
+	app.togglePaused()
+	if !app.dashboard.IsPaused() {
+		t.Fatal("expected paused state")
+	}
+	sqlInsert := `INSERT INTO history VALUES ('paused-row-1', 1797505500000, 'Rex', 'dev.rex', '暂停期间的语音', '', 1200, 'done');`
+	if out, err := exec.Command("sqlite3", dbPath, sqlInsert).CombinedOutput(); err != nil {
+		t.Fatalf("insert paused row: %v: %s", err, out)
+	}
+	time.Sleep(450 * time.Millisecond)
+	if st.Snapshot().VoxtIDs["paused-row-1"] {
+		t.Fatal("synced voice row while paused")
+	}
+
+	// Resume tracking -> togglePaused must immediately catch up the missed voice record!
+	app.togglePaused()
+	if app.dashboard.IsPaused() {
+		t.Fatal("expected resumed state")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st.Snapshot().VoxtIDs["paused-row-1"] {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !st.Snapshot().VoxtIDs["paused-row-1"] {
+		t.Fatal("resuming from pause did not catch up missed Voxt record")
 	}
 }

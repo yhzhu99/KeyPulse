@@ -14,10 +14,7 @@ type App struct {
 	Year            int
 	Selected        string
 	AppMode         bool
-	Syncing         bool
-	SyncMessage     string
 	OpenPermissions func()
-	OnSync          func() (string, error)
 	Restart         func()
 	KeyboardStatus  func() string
 	RimeStatus      func() string
@@ -145,16 +142,9 @@ func (a *App) View(c *ui.Context) {
 						SingleLine()
 				})
 				ui.Spacer(c)
-				if a.SyncMessage != "" {
-					ui.Text(c, a.SyncMessage).
-						FontSize(11).
-						TextColor(palette.muted).
-						SingleLine().
-						Ellipsis("…")
-				}
 				ui.Row(c).
 					AlignItems(ui.Center).
-					Padding(5, 10).
+					Padding(5, 11).
 					Gap(9).
 					Background(palette.surface).
 					Border(1, palette.border).
@@ -167,9 +157,6 @@ func (a *App) View(c *ui.Context) {
 						ui.Box(c).Width(1).Height(11).Background(palette.border)
 						statusStripItem(c, "Voxt", resolveStatus(a.VoxtStatus))
 					})
-				if actionButton(c, "sync-voxt", "同步 Voxt") && a.OnSync != nil {
-					a.SyncMessage, _ = a.OnSync()
-				}
 			})
 
 			if hasPermBanner {

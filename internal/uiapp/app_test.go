@@ -19,6 +19,9 @@ func TestPopoverView(t *testing.T) {
 			t.Fatalf("missing %s", text)
 		}
 	}
+	if tt.HasText("同步") {
+		t.Fatalf("manual sync button should be removed from popover: %v", tt.Texts())
+	}
 	r, ok := tt.Find("退出")
 	if !ok || r.Y+r.H > 408 {
 		t.Fatalf("clipped %+v", r)
@@ -42,10 +45,13 @@ func TestHeadlessDashboard(t *testing.T) {
 				t.Fatalf("%dx%d missing %q", size[0], size[1], text)
 			}
 		}
-		// Must not render redundant standalone "分布" title.
+		// Must not render redundant standalone "分布" title or manual sync button.
 		for _, txt := range tt.Texts() {
 			if txt == "分布" {
 				t.Fatalf("%dx%d still has redundant 分布 title", size[0], size[1])
+			}
+			if txt == "同步 Voxt" || txt == "同步" {
+				t.Fatalf("%dx%d still has manual sync control %q", size[0], size[1], txt)
 			}
 		}
 		// Information architecture order: Header < Today KPIs < Metric Segmented Control < Bottom cards.
@@ -85,6 +91,21 @@ func TestDashboardDynamicYearsOmitsEmptyYear(t *testing.T) {
 	}
 	if tt.HasText(prevYear) {
 		t.Fatalf("empty previous year %s should not be displayed", prevYear)
+	}
+}
+
+func TestDashboardReflectsRealVoxtStatus(t *testing.T) {
+	s, _ := store.New(filepath.Join(t.TempDir(), "x"))
+	a := New(s)
+	a.VoxtStatus = func() string { return "未检测到" }
+	tt := ui.NewTester(a.View, 980, 720)
+	if !tt.HasText("Voxt · 未检测到") {
+		t.Fatalf("missing real Voxt missing status: %v", tt.Texts())
+	}
+	a.VoxtStatus = func() string { return "正常" }
+	tt.Frame()
+	if !tt.HasText("Voxt · 正常") {
+		t.Fatalf("missing real Voxt normal status: %v", tt.Texts())
 	}
 }
 
