@@ -29,23 +29,106 @@ import (
 )
 
 type runtimeApp struct {
-	statistics     *store.Store
-	dashboard      *uiapp.App
-	collector      *collector.Collector
-	window         *mygo.Window
-	popover        *mygo.Window
-	popoverClosing bool
-	tray           *mygo.Tray
-	lock           *os.File
-	mu             sync.RWMutex
-	lastRefreshNS  atomic.Int64
-	syncMu         sync.Mutex
-	quitting       bool
-	stopPoll       chan struct{}
-	voxtSignature  voxt.FileSignature
-	lastVoxtSync   time.Time
-	watcher        *rime.Watcher
-	showTitle      atomic.Bool
+	statistics       *store.Store
+	dashboard        *uiapp.App
+	collector        *collector.Collector
+	window           *mygo.Window
+	popover          *mygo.Window
+	popoverClosing   bool
+	tray             *mygo.Tray
+	lock             *os.File
+	mu               sync.RWMutex
+	performMu        sync.Mutex
+	refreshScheduler *refreshScheduler
+	syncMu           sync.Mutex
+	quitting         atomic.Bool
+	stopPoll         chan struct{}
+	voxtSignature    voxt.FileSignature
+	watcher          *rime.Watcher
+	voxtWatcher      *voxt.Watcher
+	voxtWatcherMu    sync.Mutex
+	lastTrayTitle    string
+	lastTrayTip      string
+	showTitle        atomic.Bool
+}
+
+// refreshScheduler implements leading + trailing coalescing: the first
+// refresh runs immediately, later requests within the interval merge into one
+// trailing refresh, and no timer remains once activity stops.
+type refreshScheduler struct {
+	interval time.Duration
+	mu       sync.Mutex
+	last     time.Time
+	pending  bool
+	timer    *time.Timer
+	stopped  bool
+	fire     func()
+}
+
+func newRefreshScheduler(interval time.Duration, fire func()) *refreshScheduler {
+	return &refreshScheduler{interval: interval, fire: fire}
+}
+
+func (scheduler *refreshScheduler) Request(force bool) {
+	if scheduler == nil {
+		return
+	}
+	scheduler.mu.Lock()
+	if scheduler.stopped {
+		scheduler.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if !force && !scheduler.last.IsZero() && now.Sub(scheduler.last) < scheduler.interval {
+		scheduler.pending = true
+		if scheduler.timer == nil {
+			wait := scheduler.interval - now.Sub(scheduler.last)
+			scheduler.timer = time.AfterFunc(wait, scheduler.trailing)
+		}
+		scheduler.mu.Unlock()
+		return
+	}
+	scheduler.last = now
+	scheduler.pending = false
+	if scheduler.timer != nil {
+		scheduler.timer.Stop()
+		scheduler.timer = nil
+	}
+	fire := scheduler.fire
+	scheduler.mu.Unlock()
+	if fire != nil {
+		fire()
+	}
+}
+
+func (scheduler *refreshScheduler) trailing() {
+	scheduler.mu.Lock()
+	scheduler.timer = nil
+	if scheduler.stopped || !scheduler.pending {
+		scheduler.mu.Unlock()
+		return
+	}
+	scheduler.pending = false
+	scheduler.last = time.Now()
+	fire := scheduler.fire
+	scheduler.mu.Unlock()
+	if fire != nil {
+		fire()
+	}
+}
+
+func (scheduler *refreshScheduler) Stop() {
+	if scheduler == nil {
+		return
+	}
+	scheduler.mu.Lock()
+	scheduler.stopped = true
+	scheduler.pending = false
+	if scheduler.timer != nil {
+		scheduler.timer.Stop()
+		scheduler.timer = nil
+	}
+	scheduler.mu.Unlock()
 }
 
 func main() {
@@ -64,6 +147,7 @@ func main() {
 		log.Fatal(err)
 	}
 	application := &runtimeApp{statistics: statistics, lock: lock, stopPoll: make(chan struct{})}
+	application.refreshScheduler = newRefreshScheduler(100*time.Millisecond, application.performRefresh)
 	application.showTitle.Store(true)
 	application.dashboard = uiapp.New(statistics)
 	application.dashboard.OpenPermissions = collector.OpenPermissions
@@ -103,16 +187,19 @@ func main() {
 	}
 	_ = application.collector.Start()
 	_, _ = application.syncVoxt()
-	application.voxtSignature = voxt.New("").Signature()
-	application.lastVoxtSync = time.Now()
+	application.startVoxtWatcher()
 
 	mygo.App.SetName("KeyPulse")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+	mygo.App.OnWindowAllClosed(func() {})
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
-		application.quitting = true
+		application.quitting.Store(true)
+		application.refreshScheduler.Stop()
 		close(application.stopPoll)
 		application.collector.Stop()
-		application.watcher.Stop()
+		watcher := application.watcher
+		go watcher.Stop()
+		go application.stopVoxtWatcher()
 		_ = application.statistics.Close()
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
@@ -185,14 +272,57 @@ func (sink eventSink) Shortcut(event collector.ShortcutEvent) {
 func (application *runtimeApp) syncVoxt() (voxt.Result, error) {
 	application.syncMu.Lock()
 	defer application.syncMu.Unlock()
-	result, err := voxt.New("").Sync(context.Background(), application.statistics)
-	signature := voxt.New("").Signature()
+	syncer := voxt.New("")
+	signature := syncer.Signature()
+	result, err := syncer.Sync(context.Background(), application.statistics)
 	application.mu.Lock()
-	application.lastVoxtSync = time.Now()
-	application.voxtSignature = signature
+	if err == nil {
+		application.voxtSignature = signature
+	}
 	application.mu.Unlock()
 	application.refresh(true)
 	return result, err
+}
+
+func (application *runtimeApp) startVoxtWatcher() {
+	watcher := voxt.NewWatcher("", application.onVoxtChanged)
+	application.voxtWatcherMu.Lock()
+	old := application.voxtWatcher
+	application.voxtWatcher = watcher
+	application.voxtWatcherMu.Unlock()
+	if old != nil {
+		go old.Stop()
+	}
+	watcher.Start()
+	application.mu.RLock()
+	last := application.voxtSignature
+	application.mu.RUnlock()
+	if !voxt.New("").Signature().Equal(last) {
+		go func() { _, _ = application.syncVoxt() }()
+	}
+}
+
+func (application *runtimeApp) stopVoxtWatcher() {
+	application.voxtWatcherMu.Lock()
+	watcher := application.voxtWatcher
+	application.voxtWatcher = nil
+	application.voxtWatcherMu.Unlock()
+	if watcher != nil {
+		watcher.Stop()
+	}
+}
+
+func (application *runtimeApp) onVoxtChanged(signature voxt.FileSignature) {
+	if application.quitting.Load() || application.dashboard.IsPaused() {
+		return
+	}
+	application.mu.RLock()
+	last := application.voxtSignature
+	application.mu.RUnlock()
+	if signature.Equal(last) {
+		return
+	}
+	_, _ = application.syncVoxt()
 }
 
 func (application *runtimeApp) syncMessage() (string, error) {
@@ -221,33 +351,41 @@ func (application *runtimeApp) restart() {
 }
 
 func (application *runtimeApp) refresh(force bool) {
-	if !force {
-		now := time.Now().UnixNano()
-		last := application.lastRefreshNS.Load()
-		if now-last < int64(100*time.Millisecond) {
-			return
-		}
-		application.lastRefreshNS.Store(now)
+	application.refreshScheduler.Request(force)
+}
+
+func (application *runtimeApp) performRefresh() {
+	if application.quitting.Load() {
+		return
 	}
+	application.performMu.Lock()
+	defer application.performMu.Unlock()
 	application.mu.RLock()
 	window := application.window
 	popover := application.popover
 	tray := application.tray
 	application.mu.RUnlock()
-	if window != nil {
+	if window != nil && window.IsVisible() {
 		window.Invalidate()
 	}
 	if popover != nil {
 		popover.Invalidate()
 	}
 	if tray != nil {
-		today := application.statistics.Snapshot().Days[time.Now().Format("2006-01-02")]
+		today := application.statistics.TodaySummary(time.Now().Format("2006-01-02"))
 		title := ""
 		if application.showTitle.Load() {
-			title = trayTitle(today.OutputTotal())
+			title = trayTitle(today.OutputTotal)
 		}
-		tray.SetTitle(title)
-		tray.SetToolTip(fmt.Sprintf("今日产出 %d 字词 · 中文 %d · 英文 %d · 击键 %d", today.OutputTotal(), today.ZhTotal(), today.EnWordsTotal(), today.Keystrokes))
+		tip := fmt.Sprintf("今日产出 %d 字词 · 中文 %d · 英文 %d · 击键 %d", today.OutputTotal, today.ZhTotal, today.EnWordsTotal, today.Keystrokes)
+		if title != application.lastTrayTitle {
+			application.lastTrayTitle = title
+			tray.SetTitle(title)
+		}
+		if tip != application.lastTrayTip {
+			application.lastTrayTip = tip
+			tray.SetToolTip(tip)
+		}
 	}
 }
 
@@ -257,27 +395,6 @@ func (application *runtimeApp) ready() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	application.mu.Lock()
-	application.window = mygo.NewWindow(mygo.WindowOptions{
-		Title:       "KeyPulse",
-		Width:       960,
-		Height:      680,
-		MinWidth:    840,
-		MinHeight:   600,
-		Hidden:      true,
-		Content:     ui.View(application.dashboard.View),
-		SkipTaskbar: true,
-	})
-	window := application.window
-	application.mu.Unlock()
-	window.OnClose(func(event *mygo.CloseEvent) {
-		if application.quitting {
-			return
-		}
-		event.PreventDefault()
-		window.Hide()
-	})
-	window.OnShow(func() { application.refresh(true) })
 	application.tray.OnClick(application.togglePopover)
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "打开面板", Click: func(*mygo.MenuItem, *mygo.Window) {
@@ -299,19 +416,55 @@ func (application *runtimeApp) ready() {
 		defer application.tray.SetMenu(nil)
 		application.tray.PopUpMenu()
 	})
-	go application.pollVoxt()
+	application.refresh(true)
+	go application.voxtFallbackLoop()
+}
+
+func (application *runtimeApp) ensureDashboardWindow() *mygo.Window {
+	application.mu.Lock()
+	if application.window != nil && !application.window.IsDestroyed() {
+		window := application.window
+		application.mu.Unlock()
+		return window
+	}
+	application.mu.Unlock()
+
+	window := mygo.NewWindow(mygo.WindowOptions{
+		Title:       "KeyPulse",
+		Width:       960,
+		Height:      680,
+		MinWidth:    840,
+		MinHeight:   600,
+		Hidden:      true,
+		Content:     ui.View(application.dashboard.View),
+		SkipTaskbar: true,
+	})
+	window.OnClosed(func() {
+		application.mu.Lock()
+		if application.window == window {
+			application.window = nil
+		}
+		application.mu.Unlock()
+	})
+	window.OnShow(func() { application.refresh(true) })
+	application.mu.Lock()
+	if application.window != nil && !application.window.IsDestroyed() {
+		existing := application.window
+		application.mu.Unlock()
+		window.Destroy()
+		return existing
+	}
+	application.window = window
+	application.mu.Unlock()
+	return window
 }
 
 func (application *runtimeApp) showDashboard() {
 	application.closePopover()
-	application.mu.RLock()
-	window := application.window
-	application.mu.RUnlock()
-	if window != nil {
-		window.Show()
-		window.Focus()
-		application.refresh(true)
-	}
+	window := application.ensureDashboardWindow()
+	window.Show()
+	window.Focus()
+	application.refresh(true)
 }
 
 func (application *runtimeApp) closePopover() {
@@ -391,23 +544,37 @@ func (application *runtimeApp) togglePopover() {
 	application.refresh(true)
 }
 
-func (application *runtimeApp) pollVoxt() {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+func (application *runtimeApp) voxtFallbackLoop() {
 	for {
+		timer := time.NewTimer(10 * time.Minute)
 		select {
-		case <-ticker.C:
-			syncer := voxt.New("")
-			signature := syncer.Signature()
-			application.mu.RLock()
-			lastSignature := application.voxtSignature
-			lastSync := application.lastVoxtSync
-			application.mu.RUnlock()
-			if !signature.Equal(lastSignature) || time.Since(lastSync) >= 30*time.Second {
-				_, _ = application.syncVoxt()
-			}
+		case <-timer.C:
+			application.voxtFallbackTick()
 		case <-application.stopPoll:
+			timer.Stop()
 			return
+		}
+	}
+}
+
+func (application *runtimeApp) voxtFallbackTick() {
+	if application.quitting.Load() {
+		return
+	}
+	signature := voxt.New("").Signature()
+	application.mu.RLock()
+	last := application.voxtSignature
+	application.mu.RUnlock()
+	if !signature.Equal(last) {
+		_, _ = application.syncVoxt()
+	}
+	application.voxtWatcherMu.Lock()
+	watcher := application.voxtWatcher
+	application.voxtWatcherMu.Unlock()
+	if watcher == nil || !watcher.Active() {
+		dir := filepath.Dir(voxt.DefaultPath())
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			application.startVoxtWatcher()
 		}
 	}
 }

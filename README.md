@@ -19,8 +19,9 @@ KeyPulse 不记录原始键入字符、单词、剪贴板或 Voxt 文本。Voxt 
 ```text
 main.go                 单实例、菜单栏、窗口与后台同步
 internal/store          原子 JSON 聚合存储，内存累加、延迟落盘
-internal/collector      macOS CGEventTap 与其他平台空实现
-internal/voxt           VoxtNew SQLite 只读同步
+internal/collector      macOS CGEventTap 全键盘物理击键与一次性英文词空闲结算
+internal/rime           Rime 状态与提交事件（kqueue 监听、原子 rename 消费）
+internal/voxt           VoxtNew SQLite 只读同步与 kqueue 事件监听
 internal/uiapp          MyGo GPU 原生界面与图表
 scripts/gen-icon.go     无外部素材生成应用图标
 scripts/build-mac.sh    macOS 应用打包
