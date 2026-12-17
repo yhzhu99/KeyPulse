@@ -157,3 +157,49 @@ func TestSecureInputEventIsDropped(t *testing.T) {
 		t.Fatalf("secure event leaked: %+v", sink)
 	}
 }
+
+func TestRimeChineseCommitZeroEnglishWordsAndResetWords(t *testing.T) {
+	// With Chinese mode active, Rime composition keys never accumulate an
+	// English word or emit English word counts.
+	chineseSink := &recordingSink{}
+	chinese := New(chineseSink)
+	chinese.SetChineseMode(func() bool { return true })
+	chinese.handleKeyDown(45, 0, false, false, true, true, true, 1, 1, 0, "N", "Editor")
+	chinese.handleKeyDown(34, 0, false, false, true, true, true, 1, 1, 0, "I", "Editor")
+	chinese.handleKeyDown(49, 0, false, false, true, true, false, 0, 4, 0, "空格", "Editor")
+	for _, event := range chineseSink.keyboards {
+		if event.EnChars != 0 || event.EnWords != 0 {
+			t.Fatalf("Chinese Rime input counted English word: %+v", event)
+		}
+	}
+
+	// If key events raced ahead of the ascii_mode update, ResetWords (called
+	// on the Rime commit callback) clears the pending English word so the
+	// following boundary cannot settle it.
+	sink := &recordingSink{}
+	collector := New(sink)
+	collector.SetChineseMode(func() bool { return false })
+	collector.handleKeyDown(45, 0, false, false, true, true, true, 1, 1, 0, "N", "Editor")
+	collector.handleKeyDown(34, 0, false, false, true, true, true, 1, 1, 0, "I", "Editor")
+	if len(sink.keyboards) != 2 || sink.keyboards[1].EnChars == 0 {
+		t.Fatalf("fixture did not accumulate a pending English word: %+v", sink.keyboards)
+	}
+	if !collector.words.idleTimerActive() {
+		t.Fatal("pending word did not arm idle timer")
+	}
+	collector.ResetWords()
+	if collector.words.idleTimerActive() {
+		t.Fatal("ResetWords left the idle timer armed")
+	}
+	if got := collector.words.Flush(); got.EnWords != 0 || got.EnChars != 0 {
+		t.Fatalf("ResetWords left pending word counts: %+v", got)
+	}
+	collector.handleKeyDown(49, 0, false, false, false, false, false, 0, 4, 0, " ", "Editor")
+	last := sink.keyboards[len(sink.keyboards)-1]
+	if last.EnWords != 0 {
+		t.Fatalf("Rime Chinese commit leaked English word: %+v", last)
+	}
+	if len(sink.words) != 0 {
+		t.Fatalf("unexpected delayed English word after ResetWords: %+v", sink.words)
+	}
+}

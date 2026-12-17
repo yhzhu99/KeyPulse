@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -238,5 +239,89 @@ func TestReadStateCachesUnchangedMtimeAndSize(t *testing.T) {
 	w.consume()
 	if !w.IsChineseMode() {
 		t.Fatal("changed state file was not parsed")
+	}
+}
+
+func TestKeypulseLuaCallbackSignatureAndConnectionCleanup(t *testing.T) {
+	script := string(luaScript)
+	for _, want := range []string{
+		"local option_notifier = function(ctx, name)",
+		`if name == "ascii_mode" then`,
+		"local last_ascii",
+		"local dir_ready",
+		`if ctx:get_option("ascii_mode") ~= last_ascii then`,
+		"env.__keypulse_option_conn = env.engine.context.option_update_notifier:connect(option_notifier)",
+		"env.__keypulse_commit_conn = env.engine.context.commit_notifier:connect(commit_notifier)",
+		"env.__keypulse_option_conn:disconnect()",
+		"env.__keypulse_commit_conn:disconnect()",
+		"if zh == 0 and words == 0 and chars == 0 then",
+		"if zh > 0 then",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("keypulse_stats.lua missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{
+		"local option_notifier = function(name)",
+		"option_update_notifier:disconnect(",
+		"commit_notifier:disconnect(",
+	} {
+		if strings.Contains(script, unwanted) {
+			t.Errorf("keypulse_stats.lua still contains obsolete pattern %q", unwanted)
+		}
+	}
+}
+
+func TestReadStateDetectsInodeChangeWithSameSizeAndMtime(t *testing.T) {
+	w, _, statePath := newTestWatcher(t, nil)
+	original := `{"ascii_mode":true} `  // same length as alternate
+	alternate := `{"ascii_mode":false}` // ascii=false => Chinese mode
+	if len(original) != len(alternate) {
+		t.Fatalf("fixture sizes differ: %d vs %d", len(original), len(alternate))
+	}
+	if err := os.WriteFile(statePath, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.consume()
+	if w.IsChineseMode() {
+		t.Fatal("original state should be English mode")
+	}
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStat := info.Sys().(*syscall.Stat_t)
+
+	replacement := statePath + ".replacement"
+	if err := os.WriteFile(replacement, []byte(alternate), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	replacementInfo, err := os.Stat(replacement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replacementInfo.Sys().(*syscall.Stat_t).Ino == oldStat.Ino {
+		t.Fatal("fixture replacement reused the same inode")
+	}
+	if err := os.Rename(replacement, statePath); err != nil {
+		t.Fatal(err)
+	}
+	newInfo, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newInfo.Size() != info.Size() || newInfo.ModTime().UnixNano() != info.ModTime().UnixNano() {
+		t.Fatalf("fixture size/mtime changed: old=%d/%d new=%d/%d",
+			info.Size(), info.ModTime().UnixNano(), newInfo.Size(), newInfo.ModTime().UnixNano())
+	}
+	if newInfo.Sys().(*syscall.Stat_t).Ino == oldStat.Ino {
+		t.Fatal("atomic rename did not change inode")
+	}
+	w.consume()
+	if !w.IsChineseMode() {
+		t.Fatal("inode change with identical size/mtime was not detected")
 	}
 }

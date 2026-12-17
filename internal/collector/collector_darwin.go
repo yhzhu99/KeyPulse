@@ -45,6 +45,15 @@ func New(sink EventSink) *Collector {
 
 func (collector *Collector) SetChineseMode(fn func() bool) { collector.isChinese = fn }
 
+// ResetWords drops any pending English word state, e.g. when Rime commits
+// Chinese text while key events raced ahead of the mode notification.
+func (collector *Collector) ResetWords() {
+	if collector == nil || collector.words == nil {
+		return
+	}
+	collector.words.Reset()
+}
+
 func (collector *Collector) Start() error {
 	collector.startOnce.Do(func() {
 		activeCollector = collector

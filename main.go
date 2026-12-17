@@ -154,12 +154,22 @@ func main() {
 	application.dashboard.OnSync = application.syncMessage
 	application.dashboard.Restart = application.restart
 	application.watcher = rime.NewWatcher("", func(at time.Time, app string, zh, enWords, enChars int) {
+		if application.collector != nil {
+			application.collector.ResetWords()
+		}
 		if !application.dashboard.IsPaused() {
 			_ = statistics.AddRimeCommit(at, app, zh, enWords, enChars)
 			application.refresh(true)
 		}
 	})
 	_ = application.watcher.EnsureInstalled()
+	sink := eventSink{
+		statistics: application.statistics,
+		dashboard:  application.dashboard,
+		refresh:    func() { application.refresh(false) },
+	}
+	application.collector = collector.New(sink)
+	application.collector.SetChineseMode(application.watcher.IsChineseMode)
 	application.watcher.Start()
 	application.dashboard.RimeStatus = func() string {
 		switch application.watcher.Status() {
@@ -172,13 +182,6 @@ func main() {
 		}
 	}
 	application.dashboard.VoxtStatus = func() string { return "正常" }
-	sink := eventSink{
-		statistics: application.statistics,
-		dashboard:  application.dashboard,
-		refresh:    func() { application.refresh(false) },
-	}
-	application.collector = collector.New(sink)
-	application.collector.SetChineseMode(application.watcher.IsChineseMode)
 	application.dashboard.KeyboardStatus = func() string {
 		if application.collector.PermissionRequired() {
 			return "待授权"

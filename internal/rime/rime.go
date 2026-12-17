@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/yhzhu99/KeyPulse/internal/collector"
@@ -27,8 +28,17 @@ const (
 )
 
 type stateFileSig struct {
+	inode   uint64
 	size    int64
 	modNano int64
+}
+
+func stateSignature(info os.FileInfo) stateFileSig {
+	var inode uint64
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		inode = uint64(stat.Ino)
+	}
+	return stateFileSig{inode: inode, size: info.Size(), modNano: info.ModTime().UnixNano()}
 }
 
 type Watcher struct {
@@ -242,7 +252,7 @@ func (w *Watcher) readState() {
 	if err != nil {
 		return
 	}
-	sig := stateFileSig{size: info.Size(), modNano: info.ModTime().UnixNano()}
+	sig := stateSignature(info)
 	w.mu.RLock()
 	unchanged := w.hasStateSig && w.stateSig == sig
 	w.mu.RUnlock()
