@@ -41,6 +41,11 @@ func stateSignature(info os.FileInfo) stateFileSig {
 	return stateFileSig{inode: inode, size: info.Size(), modNano: info.ModTime().UnixNano()}
 }
 
+const (
+	liveCommitMaxAge = 15 * time.Second
+	liveCommitMaxFtr = 5 * time.Second
+)
+
 type Watcher struct {
 	mu            sync.RWMutex
 	home, dir     string
@@ -59,6 +64,8 @@ type Watcher struct {
 	kqFD          int
 	wakeIdent     uint64
 	onCommit      func(time.Time, string, int, int, int)
+	frontmost     func() string
+	now           func() time.Time
 }
 
 func NewWatcher(home string, onCommit func(time.Time, string, int, int, int)) *Watcher {
@@ -72,6 +79,8 @@ func NewWatcher(home string, onCommit func(time.Time, string, int, int, int)) *W
 		state:  filepath.Join(dir, "rime-state.json"),
 		stop:   make(chan struct{}), done: make(chan struct{}),
 		onCommit: onCommit, status: StatusUnknown, kqFD: -1,
+		frontmost: collector.FrontmostApp,
+		now:       time.Now,
 	}
 }
 
@@ -242,9 +251,31 @@ func (w *Watcher) consumeEvents() {
 			continue
 		}
 		if w.onCommit != nil {
-			w.onCommit(time.Unix(event.TS, 0), collector.FrontmostApp(), event.Zh, event.EnWords, event.EnChars)
+			at := time.Unix(event.TS, 0)
+			w.onCommit(at, w.resolveCommitApp(at), event.Zh, event.EnWords, event.EnChars)
 		}
 	}
+}
+
+func (w *Watcher) resolveCommitApp(at time.Time) string {
+	nowFn := w.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	age := nowFn().Sub(at)
+	if age > liveCommitMaxAge || age < -liveCommitMaxFtr {
+		// Commits queued while KeyPulse was closed have no reliable live frontmost app.
+		return store.AppSourceRime
+	}
+	frontFn := w.frontmost
+	if frontFn == nil {
+		frontFn = collector.FrontmostApp
+	}
+	app := strings.TrimSpace(frontFn())
+	if app == "" || app == "未知应用" || app == "未命名应用" {
+		return store.AppSourceRime
+	}
+	return app
 }
 
 func (w *Watcher) readState() {

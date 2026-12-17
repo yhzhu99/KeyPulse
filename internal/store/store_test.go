@@ -107,3 +107,50 @@ func TestMigratesV1WithoutLegacyOutput(t *testing.T) {
 		t.Fatalf("app migration: %+v", snap.Apps)
 	}
 }
+
+func TestCleanupLegacyUnknownAppBucketsPreservesTotals(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stats.json")
+	payload := `{
+  "version": 2,
+  "days": {"2026-12-17": {"rime_zh": 637, "key_en_words": 8, "voice_zh": 20}},
+  "shortcuts": {"⌘C": 3},
+  "apps": {
+    "未知应用": {"keystrokes": 0, "zh_chars": 637, "en_words": 8, "voice_zh": 0, "voice_en_words": 0},
+    "": {"keystrokes": 0, "zh_chars": 0, "en_words": 0, "voice_zh": 20, "voice_en_words": 0},
+    "EmptyZeroApp": {"keystrokes": 0, "zh_chars": 0, "en_words": 0, "voice_zh": 0, "voice_en_words": 0},
+    "WeChat": {"keystrokes": 100, "zh_chars": 50, "en_words": 2, "voice_zh": 0, "voice_en_words": 0}
+  },
+  "voxt_ids": {}
+}`
+	if err := os.WriteFile(path, []byte(payload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := s.Snapshot()
+	if _, exists := snap.Apps["未知应用"]; exists {
+		t.Fatalf("legacy 未知应用 was not reclassified: %+v", snap.Apps)
+	}
+	if _, exists := snap.Apps[""]; exists {
+		t.Fatalf("empty app key was not reclassified: %+v", snap.Apps)
+	}
+	if _, exists := snap.Apps["EmptyZeroApp"]; exists {
+		t.Fatalf("zero-activity app was not pruned: %+v", snap.Apps)
+	}
+	if got := snap.Apps[AppSourceRime]; got.ZhChars != 637 || got.EnWords != 8 || got.Keystrokes != 0 {
+		t.Fatalf("Rime bucket = %+v, want zh=637 en=8", got)
+	}
+	if got := snap.Apps[AppSourceVoxt]; got.VoiceZh != 20 {
+		t.Fatalf("Voxt bucket = %+v, want voice_zh=20", got)
+	}
+	if got := snap.Apps["WeChat"]; got.Keystrokes != 100 || got.ZhChars != 50 {
+		t.Fatalf("WeChat altered: %+v", got)
+	}
+	// Adding a shortcut must not create a zero-activity app entry.
+	_ = s.AddShortcut(time.Date(2026, 12, 17, 15, 0, 0, 0, time.Local), "GhostApp", "⌘K")
+	if _, exists := s.Snapshot().Apps["GhostApp"]; exists {
+		t.Fatalf("AddShortcut created zero-activity app entry")
+	}
+}

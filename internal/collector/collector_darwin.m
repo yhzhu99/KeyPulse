@@ -19,7 +19,7 @@ static uint64_t kp_previous_modifier_flags = 0;
 static os_unfair_lock kp_state_lock = OS_UNFAIR_LOCK_INIT;
 static bool kp_cached_ime = false;
 static bool kp_cached_squirrel = false;
-static char kp_cached_app[256] = "未知应用";
+static char kp_cached_app[256] = "";
 static bool kp_observers_installed = false;
 static id kp_app_observer = nil;
 static id kp_ime_observer = nil;
@@ -59,21 +59,63 @@ static void kp_refresh_ime_on_main(void) {
     }
 }
 
+static NSString *kp_resolve_app_name(NSRunningApplication *application) {
+    if (application == nil) {
+        return nil;
+    }
+    NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *localized = [application.localizedName stringByTrimmingCharactersInSet:whitespace];
+    if (localized.length > 0) {
+        return localized;
+    }
+    NSString *bundleFile = [[application.bundleURL lastPathComponent] stringByDeletingPathExtension];
+    bundleFile = [bundleFile stringByTrimmingCharactersInSet:whitespace];
+    if (bundleFile.length > 0) {
+        return bundleFile;
+    }
+    NSString *execName = [[application.executableURL lastPathComponent] stringByTrimmingCharactersInSet:whitespace];
+    if (execName.length > 0) {
+        return execName;
+    }
+    NSString *bundleID = [application.bundleIdentifier stringByTrimmingCharactersInSet:whitespace];
+    if (bundleID.length > 0) {
+        NSArray<NSString *> *parts = [bundleID componentsSeparatedByString:@"."];
+        NSString *last = [parts.lastObject stringByTrimmingCharactersInSet:whitespace];
+        return last.length > 0 ? last : bundleID;
+    }
+    return nil;
+}
+
 static void kp_refresh_app_on_main(NSRunningApplication *application) {
     @autoreleasepool {
         if (application == nil) {
             application = [[NSWorkspace sharedWorkspace] frontmostApplication];
         }
-        NSString *name = application.localizedName ?: application.bundleIdentifier ?: @"未知应用";
-        const char *utf8 = name.UTF8String ?: "未知应用";
+        NSString *name = kp_resolve_app_name(application);
+        if (name.length == 0) {
+            return;
+        }
+        const char *utf8 = name.UTF8String;
+        if (utf8 == NULL || utf8[0] == '\0') {
+            return;
+        }
         os_unfair_lock_lock(&kp_state_lock);
         strlcpy(kp_cached_app, utf8, sizeof(kp_cached_app));
         os_unfair_lock_unlock(&kp_state_lock);
     }
 }
 
+void kp_warmup_frontmost_state(void) {
+    @autoreleasepool {
+        kp_refresh_app_on_main(nil);
+        if ([NSThread isMainThread]) {
+            kp_refresh_ime_on_main();
+        }
+    }
+}
+
 static void kp_install_main_observers(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    void (^install)(void) = ^{
         if (kp_observers_installed) {
             return;
         }
@@ -97,7 +139,12 @@ static void kp_install_main_observers(void) {
                     usingBlock:^(__unused NSNotification *note) {
                         kp_refresh_ime_on_main();
                     }];
-    });
+    };
+    if ([NSThread isMainThread]) {
+        install();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), install);
+    }
 }
 
 static bool kp_is_cjk_scalar(uint32_t scalar) {
@@ -179,6 +226,19 @@ static bool kp_is_squirrel(void) {
 }
 
 void kp_copy_frontmost_app(char *buffer, size_t size) {
+    if (buffer == NULL || size == 0) {
+        return;
+    }
+    os_unfair_lock_lock(&kp_state_lock);
+    bool empty = (kp_cached_app[0] == '\0');
+    if (!empty) {
+        strlcpy(buffer, kp_cached_app, size);
+    }
+    os_unfair_lock_unlock(&kp_state_lock);
+    if (!empty) {
+        return;
+    }
+    kp_refresh_app_on_main(nil);
     os_unfair_lock_lock(&kp_state_lock);
     strlcpy(buffer, kp_cached_app, size);
     os_unfair_lock_unlock(&kp_state_lock);

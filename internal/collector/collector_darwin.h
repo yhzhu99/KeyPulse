@@ -20,6 +20,7 @@ bool kp_media_key_is_press(int64_t subtype, int64_t data1);
 
 void kp_collector_run(void);
 void kp_collector_stop(void);
+void kp_warmup_frontmost_state(void);
 void kp_open_input_monitoring_settings(void);
 bool kp_is_secure_event_input_enabled(void);
 bool kp_preflight_listen_event_access(void);

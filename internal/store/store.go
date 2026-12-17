@@ -6,11 +6,18 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
-const CurrentVersion = 2
+const (
+	CurrentVersion = 2
+
+	AppSourceRime  = "Rime 输入"
+	AppSourceVoxt  = "Voxt 语音"
+	AppSourceOther = "其他应用"
+)
 
 type DayStats struct {
 	Keystrokes     int            `json:"keystrokes"`
@@ -134,6 +141,58 @@ func (s *Store) migrate() {
 			s.data.Days[date] = day
 		}
 	}
+	if s.cleanupAppBuckets() {
+		s.dirty = true
+	}
+}
+
+func normalizeAppName(app, fallback string) string {
+	trimmed := strings.TrimSpace(app)
+	if trimmed == "" || trimmed == "未知应用" || trimmed == "未命名应用" {
+		return fallback
+	}
+	return trimmed
+}
+
+func mergeAppStats(dst, src AppStats) AppStats {
+	dst.Keystrokes += src.Keystrokes
+	dst.ZhChars += src.ZhChars
+	dst.EnWords += src.EnWords
+	dst.VoiceZh += src.VoiceZh
+	dst.VoiceEnWords += src.VoiceEnWords
+	return dst
+}
+
+// cleanupAppBuckets reclassifies legacy unattributed keys ("未知应用", "未命名应用", "")
+// into explicit source buckets without altering any totals, and prunes empty entries.
+func (s *Store) cleanupAppBuckets() bool {
+	changed := false
+	for _, key := range []string{"", "未知应用", "未命名应用"} {
+		stats, ok := s.data.Apps[key]
+		if !ok {
+			continue
+		}
+		delete(s.data.Apps, key)
+		changed = true
+		if stats.Keystrokes == 0 && stats.OutputTotal() == 0 {
+			continue
+		}
+		target := AppSourceOther
+		switch {
+		case stats.Keystrokes == 0 && stats.VoiceZh == 0 && stats.VoiceEnWords == 0 && (stats.ZhChars > 0 || stats.EnWords > 0):
+			target = AppSourceRime
+		case stats.Keystrokes == 0 && stats.ZhChars == 0 && stats.EnWords == 0 && (stats.VoiceZh > 0 || stats.VoiceEnWords > 0):
+			target = AppSourceVoxt
+		}
+		s.data.Apps[target] = mergeAppStats(s.data.Apps[target], stats)
+	}
+	for key, stats := range s.data.Apps {
+		if stats.Keystrokes == 0 && stats.OutputTotal() == 0 {
+			delete(s.data.Apps, key)
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (s *Store) markDirtyLocked() {
@@ -236,6 +295,7 @@ func migrateLegacy(legacy legacySnapshot) Snapshot {
 func (s *Store) AddKeyboard(at time.Time, app string, _ int) error { return s.AddKeystroke(at, app) }
 func (s *Store) AddKeystroke(at time.Time, app string) error {
 	date, h := dateHour(at)
+	app = normalizeAppName(app, AppSourceOther)
 	s.mu.Lock()
 	d := s.data.Days[date]
 	d.Keystrokes++
@@ -249,6 +309,7 @@ func (s *Store) AddKeystroke(at time.Time, app string) error {
 	return nil
 }
 func (s *Store) AddShortcut(at time.Time, app, shortcut string) error {
+	_ = app
 	date, h := dateHour(at)
 	s.mu.Lock()
 	d := s.data.Days[date]
@@ -260,15 +321,13 @@ func (s *Store) AddShortcut(at time.Time, app, shortcut string) error {
 	d.ShortcutCounts[shortcut]++
 	s.data.Days[date] = d
 	s.data.Shortcuts[shortcut]++
-	if app != "" {
-		s.data.Apps[app] = s.data.Apps[app]
-	}
 	s.markDirtyLocked()
 	s.mu.Unlock()
 	return nil
 }
 func (s *Store) AddRimeCommit(at time.Time, app string, zh, enWords, enChars int) error {
 	date, h := dateHour(at)
+	app = normalizeAppName(app, AppSourceRime)
 	s.mu.Lock()
 	d := s.data.Days[date]
 	d.RimeZh += zh
@@ -291,6 +350,7 @@ func (s *Store) AddVoice(id string, at time.Time, app string, chars int, audioMS
 	return s.AddVoiceCounts(id, at, app, TextCounts{ZhChars: chars}, audioMS)
 }
 func (s *Store) AddVoiceCounts(id string, at time.Time, app string, counts TextCounts, audioMS int64) (bool, error) {
+	app = normalizeAppName(app, AppSourceVoxt)
 	s.mu.Lock()
 	if s.data.VoxtIDs[id] {
 		s.mu.Unlock()

@@ -2,4 +2,6 @@
 
 package collector
 
+func Warmup() {}
+
 func FrontmostApp() string { return "" }

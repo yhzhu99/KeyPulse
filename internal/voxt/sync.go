@@ -5,9 +5,45 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/yhzhu99/KeyPulse/internal/store"
 )
+
+var knownBundleNames = map[string]string{
+	"com.microsoft.edgemac":       "Microsoft Edge",
+	"com.tencent.xinwechat":       "WeChat",
+	"dev.zed.zed":                 "Zed",
+	"abnerworks.typora":           "Typora",
+	"com.apple.mobilesms":         "Messages",
+	"com.apple.systempreferences": "System Settings",
+	"com.apple.finder":            "Finder",
+	"com.apple.safari":            "Safari",
+	"com.apple.terminal":          "Terminal",
+	"com.google.chrome":           "Google Chrome",
+	"com.openai.chat":             "ChatGPT",
+}
+
+func normalizeAppName(appName, appBundle string) string {
+	name := strings.TrimSpace(appName)
+	if name != "" && name != "未知应用" && name != "未命名应用" {
+		return name
+	}
+	bundle := strings.TrimSpace(appBundle)
+	if bundle != "" {
+		if mapped, ok := knownBundleNames[strings.ToLower(bundle)]; ok {
+			return mapped
+		}
+		if idx := strings.LastIndex(bundle, "."); idx >= 0 && idx+1 < len(bundle) {
+			segment := strings.TrimSpace(bundle[idx+1:])
+			if segment != "" {
+				return segment
+			}
+		}
+		return bundle
+	}
+	return store.AppSourceVoxt
+}
 
 type Syncer struct {
 	Path string

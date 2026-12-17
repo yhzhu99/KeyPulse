@@ -6,15 +6,25 @@ package voxt
 #cgo darwin LDFLAGS: -lsqlite3
 #include <sqlite3.h>
 #include <stdlib.h>
+#include <string.h>
 
-extern void kpVoxtRow(char *id, long long created_at, char *app_name,
+extern void kpVoxtRow(char *id, long long created_at, char *app_name, char *app_bundle,
                       char *result_text, char *raw_text, long long audio_ms);
 
 static int kp_voxt_callback(void *unused, int columns, char **values, char **names) {
     (void)unused;
     (void)names;
-    if (columns >= 6) {
-        kpVoxtRow(values[0], atoll(values[1]), values[2], values[3], values[4], atoll(values[5]));
+    if (columns >= 7) {
+        kpVoxtRow(values[0], atoll(values[1]), values[2], values[3], values[4], values[5], atoll(values[6]));
+    }
+    return 0;
+}
+
+static int kp_voxt_col_check(void *arg, int columns, char **values, char **names) {
+    (void)names;
+    int *has_bundle = (int *)arg;
+    if (columns >= 2 && values[1] != NULL && strcmp(values[1], "app_bundle") == 0) {
+        *has_bundle = 1;
     }
     return 0;
 }
@@ -28,11 +38,17 @@ static int kp_voxt_sync(char *uri, char **error_message) {
         return result;
     }
     sqlite3_busy_timeout(database, 2000);
-    const char *query =
-        "SELECT COALESCE(id, ''), COALESCE(created_at, 0), "
-        "COALESCE(app_name, ''), COALESCE(result, ''), "
-        "COALESCE(raw_text, ''), COALESCE(audio_ms, 0) "
-        "FROM history WHERE COALESCE(status, '') = 'done' ORDER BY created_at ASC";
+    int has_bundle = 0;
+    (void)sqlite3_exec(database, "PRAGMA table_info(history)", kp_voxt_col_check, &has_bundle, NULL);
+    const char *query = has_bundle
+        ? "SELECT COALESCE(id, ''), COALESCE(created_at, 0), "
+          "COALESCE(app_name, ''), COALESCE(app_bundle, ''), COALESCE(result, ''), "
+          "COALESCE(raw_text, ''), COALESCE(audio_ms, 0) "
+          "FROM history WHERE COALESCE(status, '') = 'done' ORDER BY created_at ASC"
+        : "SELECT COALESCE(id, ''), COALESCE(created_at, 0), "
+          "COALESCE(app_name, ''), '', COALESCE(result, ''), "
+          "COALESCE(raw_text, ''), COALESCE(audio_ms, 0) "
+          "FROM history WHERE COALESCE(status, '') = 'done' ORDER BY created_at ASC";
     char *query_error = NULL;
     result = sqlite3_exec(database, query, kp_voxt_callback, NULL, &query_error);
     if (result != SQLITE_OK) {
@@ -103,7 +119,7 @@ func syncSQLite(ctx context.Context, path string, destination *store.Store) (Res
 }
 
 //export kpVoxtRow
-func kpVoxtRow(id *C.char, createdAt C.longlong, appName *C.char, resultText *C.char, rawText *C.char, audioMS C.longlong) {
+func kpVoxtRow(id *C.char, createdAt C.longlong, appName *C.char, appBundle *C.char, resultText *C.char, rawText *C.char, audioMS C.longlong) {
 	state := &voxtSyncState
 	if state.ctx == nil || state.store == nil {
 		return
@@ -121,7 +137,8 @@ func kpVoxtRow(id *C.char, createdAt C.longlong, appName *C.char, resultText *C.
 		text = C.GoString(rawText)
 	}
 	counts := store.CountText(text)
-	added, err := state.store.AddVoiceCounts(rowID, time.UnixMilli(int64(createdAt)), C.GoString(appName), counts, int64(audioMS))
+	app := normalizeAppName(C.GoString(appName), C.GoString(appBundle))
+	added, err := state.store.AddVoiceCounts(rowID, time.UnixMilli(int64(createdAt)), app, counts, int64(audioMS))
 	if err != nil {
 		state.err = err
 		return

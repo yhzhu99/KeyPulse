@@ -1,6 +1,7 @@
 package rime
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -323,5 +324,42 @@ func TestReadStateDetectsInodeChangeWithSameSizeAndMtime(t *testing.T) {
 	w.consume()
 	if !w.IsChineseMode() {
 		t.Fatal("inode change with identical size/mtime was not detected")
+	}
+}
+
+func TestResolveCommitAppLiveOfflineAndFallback(t *testing.T) {
+	now := time.Date(2026, 12, 17, 19, 0, 0, 0, time.Local)
+	var gotApps []string
+	w, eventsPath, _ := newTestWatcher(t, func(_ time.Time, app string, _, _, _ int) {
+		gotApps = append(gotApps, app)
+	})
+	w.now = func() time.Time { return now }
+	w.frontmost = func() string { return "WeChat" }
+
+	// 1) Live commit (2s ago) attributes to frontmost app.
+	// 2) Offline commit (5 minutes ago) attributes to explicit Rime source, not launch-time app.
+	payload := fmt.Sprintf(
+		`{"ts":%d,"zh":5,"en_words":0,"en_chars":0}`+"\n"+
+			`{"ts":%d,"zh":12,"en_words":1,"en_chars":4}`+"\n",
+		now.Add(-2*time.Second).Unix(),
+		now.Add(-5*time.Minute).Unix(),
+	)
+	if err := os.WriteFile(eventsPath, []byte(payload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.consume()
+	if len(gotApps) != 2 || gotApps[0] != "WeChat" || gotApps[1] != "Rime 输入" {
+		t.Fatalf("apps = %#v, want [WeChat, Rime 输入]", gotApps)
+	}
+
+	// 3) Live commit with empty/unknown frontmost app falls back to Rime source.
+	w.frontmost = func() string { return "未知应用" }
+	gotApps = nil
+	if err := os.WriteFile(eventsPath, []byte(fmt.Sprintf(`{"ts":%d,"zh":3,"en_words":0,"en_chars":0}`+"\n", now.Unix())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.consume()
+	if len(gotApps) != 1 || gotApps[0] != "Rime 输入" {
+		t.Fatalf("fallback apps = %#v, want [Rime 输入]", gotApps)
 	}
 }

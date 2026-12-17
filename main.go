@@ -170,7 +170,9 @@ func main() {
 	}
 	application.collector = collector.New(sink)
 	application.collector.SetChineseMode(application.watcher.IsChineseMode)
-	application.watcher.Start()
+	// Warm up frontmost app & IME synchronously on the main thread before
+	// starting background watchers so early Rime commits never miss app attribution.
+	collector.Warmup()
 	application.dashboard.RimeStatus = func() string {
 		switch application.watcher.Status() {
 		case rime.StatusConnected:
@@ -189,6 +191,7 @@ func main() {
 		return "正常"
 	}
 	_ = application.collector.Start()
+	application.watcher.Start()
 	_, _ = application.syncVoxt()
 	application.startVoxtWatcher()
 
