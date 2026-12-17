@@ -116,20 +116,57 @@ func buildCalendarWindow(year int, today time.Time) calendarWindow {
 	return calendarWindow{firstDay: first, lastDay: last, gridStart: start, weeks: int(end.Sub(start)/(7*24*time.Hour)) + 1}
 }
 
+func dayHasActivity(stats store.DayStats) bool {
+	return stats.Keystrokes > 0 || stats.Shortcuts > 0 || stats.OutputTotal() > 0
+}
+
+func parseDateYear(date string) (int, bool) {
+	if len(date) != 10 || date[4] != '-' || date[7] != '-' {
+		return 0, false
+	}
+	y := 0
+	for i := 0; i < 4; i++ {
+		ch := date[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		y = y*10 + int(ch-'0')
+	}
+	return y, y >= 1970 && y <= 9999
+}
+
 func availableYears(snapshot store.Snapshot, today time.Time) []int {
-	seen := map[int]bool{0: true, today.Year(): true, today.Year() - 1: true}
-	for date := range snapshot.Days {
-		if d, err := time.ParseInLocation("2006-01-02", date, time.Local); err == nil && d.Year() >= today.Year()-4 {
-			seen[d.Year()] = true
+	todayKey := today.Local().Format("2006-01-02")
+	maxYear := today.Local().Year()
+	seen := make(map[int]struct{}, 4)
+	for date, stats := range snapshot.Days {
+		if !dayHasActivity(stats) {
+			continue
 		}
-	}
-	years := []int{0}
-	for y := today.Year(); y >= today.Year()-4; y-- {
-		if seen[y] {
-			years = append(years, y)
+		year, ok := parseDateYear(date)
+		if !ok || year > maxYear || date > todayKey {
+			continue
 		}
+		seen[year] = struct{}{}
 	}
+	activeYears := make([]int, 0, len(seen))
+	for year := range seen {
+		activeYears = append(activeYears, year)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(activeYears)))
+	years := make([]int, 0, 1+len(activeYears))
+	years = append(years, 0)
+	years = append(years, activeYears...)
 	return years
+}
+
+func containsYear(years []int, target int) bool {
+	for _, y := range years {
+		if y == target {
+			return true
+		}
+	}
+	return false
 }
 
 type monthSpan struct {
@@ -178,6 +215,10 @@ func heatmap(c *ui.Context, snapshot store.Snapshot, metric string, year *int, s
 	today := time.Now().Local()
 	today = time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.Local)
 	todayKey := today.Format("2006-01-02")
+	years := availableYears(snapshot, today)
+	if !containsYear(years, *year) {
+		*year = 0
+	}
 	cal := buildCalendarWindow(*year, today)
 	peak, total, active := 0, 0, 0
 	for d := cal.firstDay; !d.After(cal.lastDay) && !d.After(today); d = d.AddDate(0, 0, 1) {
@@ -199,7 +240,7 @@ func heatmap(c *ui.Context, snapshot store.Snapshot, metric string, year *int, s
 		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
 			ui.Text(c, fmt.Sprintf("%s · %d %s · %d 个活跃日", prefix, total, metricUnit(metric), active)).FontSize(13).Bold()
 			ui.Spacer(c)
-			for _, value := range availableYears(snapshot, today) {
+			for _, value := range years {
 				label := "近一年"
 				if value > 0 {
 					label = fmt.Sprintf("%d", value)
@@ -213,7 +254,7 @@ func heatmap(c *ui.Context, snapshot store.Snapshot, metric string, year *int, s
 					if value == 0 || value == today.Year() {
 						*selected = todayKey
 					} else {
-						*selected = latestActiveDayInYear(snapshot, value)
+						*selected = latestActiveDayInYear(snapshot, value, metric, today)
 					}
 				}
 			}
@@ -285,16 +326,30 @@ func heatmap(c *ui.Context, snapshot store.Snapshot, metric string, year *int, s
 	})
 }
 
-func latestActiveDayInYear(snapshot store.Snapshot, year int) string {
-	var dates []string
+func latestActiveDayInYear(snapshot store.Snapshot, year int, metric string, today time.Time) string {
+	prefix := fmt.Sprintf("%04d-", year)
+	todayKey := today.Local().Format("2006-01-02")
+	bestMetric := ""
+	bestAny := ""
 	for date, stats := range snapshot.Days {
-		if len(date) >= 5 && date[:5] == fmt.Sprintf("%04d-", year) && metricValue(stats, "写作产出") > 0 {
-			dates = append(dates, date)
+		if len(date) != 10 || date[:5] != prefix || date > todayKey {
+			continue
+		}
+		if metricValue(stats, metric) > 0 && date > bestMetric {
+			bestMetric = date
+		}
+		if dayHasActivity(stats) && date > bestAny {
+			bestAny = date
 		}
 	}
-	if len(dates) == 0 {
-		return fmt.Sprintf("%04d-01-01", year)
+	if bestMetric != "" {
+		return bestMetric
 	}
-	sort.Strings(dates)
-	return dates[len(dates)-1]
+	if bestAny != "" {
+		return bestAny
+	}
+	if year == today.Local().Year() {
+		return todayKey
+	}
+	return fmt.Sprintf("%04d-12-31", year)
 }
