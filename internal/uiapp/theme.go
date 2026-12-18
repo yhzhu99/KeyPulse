@@ -58,7 +58,7 @@ var palette = struct {
 	accentSoft:    ui.RGB(239, 246, 255),
 	accentBorder:  ui.RGB(191, 219, 254),
 	indigo:        ui.RGB(79, 70, 229),
-	voiceBar:      ui.RGB(112, 123, 230),
+	voiceBar:      ui.RGB(16, 185, 129),
 	okDot:         ui.RGB(22, 163, 74),
 	warnDot:       ui.RGB(217, 119, 6),
 	warnBg:        ui.RGB(255, 251, 235),

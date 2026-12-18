@@ -201,6 +201,9 @@ func (a *App) renderHourChart(c *ui.Context, today time.Time) {
 						}
 						p.Fill(ui.Rect{X: barX, Y: baselineY - bh, W: barW, H: bh}, palette.voiceBar, 2.5)
 						p.Fill(ui.Rect{X: barX, Y: baselineY - kh, W: barW, H: kh}, palette.accent, 2)
+						if bh >= 6 {
+							p.Line(barX, baselineY-kh, barX+barW, baselineY-kh, 1, palette.surface)
+						}
 					case vv > 0:
 						p.Fill(ui.Rect{X: barX, Y: baselineY - bh, W: barW, H: bh}, palette.voiceBar, 2.5)
 					default:
@@ -529,6 +532,9 @@ func (a *App) renderAppTrendChart(c *ui.Context, today time.Time) {
 						}
 						p.Fill(barRect, palette.voiceBar, 2.5)
 						p.Fill(ui.Rect{X: barX, Y: baselineY - kh, W: barW, H: kh}, palette.accent, 2)
+						if bh >= 6 {
+							p.Line(barX, baselineY-kh, barX+barW, baselineY-kh, 1, palette.surface)
+						}
 					case vv > 0:
 						p.Fill(barRect, palette.voiceBar, 2.5)
 					default:
