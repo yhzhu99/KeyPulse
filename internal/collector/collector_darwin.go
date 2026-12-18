@@ -18,12 +18,15 @@ import (
 )
 
 type Collector struct {
-	sink       EventSink
-	permission atomic.Bool
-	stopped    atomic.Bool
-	startOnce  sync.Once
-	words      *WordCounter
-	isChinese  func() bool
+	sink               EventSink
+	permission         atomic.Bool
+	stalePermission    atomic.Bool
+	keyDownObserved    atomic.Bool
+	rimeWithoutKeyDown atomic.Uint64
+	stopped            atomic.Bool
+	startOnce          sync.Once
+	words              *WordCounter
+	isChinese          func() bool
 }
 
 var activeCollector *Collector
@@ -87,7 +90,26 @@ func (collector *Collector) Stop() {
 }
 
 func (collector *Collector) PermissionRequired() bool {
-	return collector.permission.Load()
+	return collector.permission.Load() || collector.stalePermission.Load()
+}
+
+func (collector *Collector) StalePermission() bool {
+	return collector.stalePermission.Load()
+}
+
+// MarkRimeActivity records that a live Rime commit arrived from physical
+// keyboard typing. If multiple live Rime commits arrive while zero
+// kCGEventKeyDown events have ever been observed, macOS TCC Input Monitoring
+// is likely holding a stale ad-hoc signature after an app update.
+func (collector *Collector) MarkRimeActivity() {
+	if collector == nil || collector.keyDownObserved.Load() {
+		return
+	}
+	if collector.rimeWithoutKeyDown.Add(1) >= 2 {
+		if !collector.stalePermission.Swap(true) && collector.sink != nil {
+			collector.sink.PermissionRequired(true)
+		}
+	}
 }
 
 func OpenPermissions() {
@@ -103,7 +125,9 @@ func (collector *Collector) RequestPermission() {
 }
 
 func (collector *Collector) markUnneededPermission() {
-	if collector.permission.Swap(false) {
+	clearedStale := collector.stalePermission.Swap(false)
+	clearedPerm := collector.permission.Swap(false)
+	if (clearedStale || clearedPerm) && collector.sink != nil {
 		collector.sink.PermissionRequired(false)
 	}
 }
@@ -134,6 +158,8 @@ func (collector *Collector) handleKeyDown(keycode uint16, flags uint64, repeat, 
 	if collector == nil || collector.sink == nil || secure {
 		return
 	}
+	collector.keyDownObserved.Store(true)
+	collector.rimeWithoutKeyDown.Store(0)
 	collector.markUnneededPermission()
 	if repeat {
 		if keycode == 51 {
@@ -193,13 +219,13 @@ func (collector *Collector) handleKeyDown(keycode uint16, flags uint64, repeat, 
 
 // handleAuxKey records a modifier press edge or a media key press as one
 // physical keystroke. It intentionally bypasses shortcuts and the English
-// word state machine.
+// word state machine, and never clears Input Monitoring warnings because
+// media/modifier events can pass through even when keydown taps are blocked.
 func (collector *Collector) handleAuxKey(kind int, key, app string) {
 	if collector == nil || collector.sink == nil {
 		return
 	}
 	_ = kind
-	collector.markUnneededPermission()
 	collector.sink.Keyboard(KeyEvent{Key: key, App: app})
 }
 
@@ -251,7 +277,7 @@ func kpGoPermission(required C.int) {
 	if collector := activeCollector; collector != nil {
 		isRequired := required != 0
 		collector.permission.Store(isRequired)
-		collector.sink.PermissionRequired(isRequired)
+		collector.sink.PermissionRequired(isRequired || collector.stalePermission.Load())
 	}
 }
 

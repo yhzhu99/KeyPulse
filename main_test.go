@@ -28,6 +28,12 @@ func TestTrayTitle(t *testing.T) {
 			t.Fatalf("trayTitle(%d) = %q, want %q", test.output, got, test.want)
 		}
 	}
+	if got := trayDisplayTitle(120, false); got != " 120字词" {
+		t.Fatalf("trayDisplayTitle(120, false) = %q", got)
+	}
+	if got := trayDisplayTitle(120, true); got != " 120字词 · 待授权" {
+		t.Fatalf("trayDisplayTitle(120, true) = %q", got)
+	}
 }
 
 func TestAcquireLockUsesKernelLockAndPID(t *testing.T) {

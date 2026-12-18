@@ -357,6 +357,24 @@ func (s *Store) AddRimeCommit(at time.Time, app string, zh, enWords, enChars int
 func (s *Store) AddDirectCJK(at time.Time, app string, count int) error {
 	return s.AddRimeCommit(at, app, count, 0, 0)
 }
+func (s *Store) AddKeyboardEnglish(at time.Time, app string, enWords int) error {
+	if enWords <= 0 {
+		return nil
+	}
+	date, h := dateHour(at)
+	app = normalizeAppName(app, AppSourceOther)
+	s.mu.Lock()
+	d := s.data.Days[date]
+	d.KeyEnWords += enWords
+	d.Hours[h].KeyEnWords += enWords
+	s.data.Days[date] = d
+	a := s.data.Apps[app]
+	a.EnWords += enWords
+	s.data.Apps[app] = a
+	s.markDirtyLocked()
+	s.mu.Unlock()
+	return nil
+}
 func (s *Store) AddVoice(id string, at time.Time, app string, chars int, audioMS int64) (bool, error) {
 	return s.AddVoiceCounts(id, at, app, TextCounts{ZhChars: chars}, audioMS)
 }
