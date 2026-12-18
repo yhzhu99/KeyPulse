@@ -31,8 +31,12 @@ func TestAggregationPersistenceAndDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := x.Snapshot().Days["2026-01-02"]
-	if d.Keystrokes != 1 || d.RimeZh != 0 || d.VoiceZh != 2 || d.VoiceEnWords != 1 || d.Shortcuts != 1 {
+	if d.Keystrokes != 1 || d.RimeZh != 0 || d.VoiceZh != 2 || d.VoiceEnWords != 1 || d.Shortcuts != 1 || d.AudioMS != 1200 {
 		t.Fatalf("bad aggregate %#v", d)
+	}
+	dayApp := d.Apps["编辑器"]
+	if dayApp.Keystrokes != 1 || dayApp.Shortcuts != 1 || dayApp.VoiceZh != 2 || dayApp.VoiceEnWords != 1 || dayApp.AudioMS != 1200 {
+		t.Fatalf("bad per-day app aggregate %#v", dayApp)
 	}
 }
 func TestStreak(t *testing.T) {
@@ -75,6 +79,7 @@ func TestTodaySummaryZeroAllocAndConsistent(t *testing.T) {
 		EnWordsTotal: day.EnWordsTotal(),
 		Keystrokes:   day.Keystrokes,
 		Shortcuts:    day.Shortcuts,
+		AudioMS:      day.AudioMS,
 	}
 	if got != want {
 		t.Fatalf("TodaySummary = %+v, want %+v", got, want)
@@ -148,10 +153,14 @@ func TestCleanupLegacyUnknownAppBucketsPreservesTotals(t *testing.T) {
 	if got := snap.Apps["WeChat"]; got.Keystrokes != 100 || got.ZhChars != 50 {
 		t.Fatalf("WeChat altered: %+v", got)
 	}
-	// Adding a shortcut must not create a zero-activity app entry.
+	// Adding a shortcut attributes it to both global and per-day app stats.
 	_ = s.AddShortcut(time.Date(2026, 12, 17, 15, 0, 0, 0, time.Local), "GhostApp", "⌘K")
-	if _, exists := s.Snapshot().Apps["GhostApp"]; exists {
-		t.Fatalf("AddShortcut created zero-activity app entry")
+	snapAfter := s.Snapshot()
+	if got := snapAfter.Apps["GhostApp"].Shortcuts; got != 1 {
+		t.Fatalf("global GhostApp shortcuts = %d, want 1", got)
+	}
+	if got := snapAfter.Days["2026-12-17"].Apps["GhostApp"].Shortcuts; got != 1 {
+		t.Fatalf("per-day GhostApp shortcuts = %d, want 1", got)
 	}
 }
 
@@ -179,6 +188,12 @@ func TestHotReadsZeroAllocAndGenerationTracking(t *testing.T) {
 	view := s.ViewSnapshot()
 	if view.Days[today].Keystrokes != 1 || view.Shortcuts["⌘C"] != 1 || view.Apps["Rex"].Keystrokes != 2 {
 		t.Fatalf("ViewSnapshot mismatch: %+v", view)
+	}
+	if view.Days[today].ShortcutCounts["⌘C"] != 1 {
+		t.Fatalf("ViewSnapshot omitted per-day ShortcutCounts: %+v", view.Days[today].ShortcutCounts)
+	}
+	if view.Days[today].Apps["Rex"].Keystrokes != 1 || view.Days[today].Apps["Rex"].Shortcuts != 1 {
+		t.Fatalf("ViewSnapshot omitted per-day Apps: %+v", view.Days[today].Apps)
 	}
 	if len(view.VoxtIDs) != 0 {
 		t.Fatalf("ViewSnapshot should omit internal VoxtIDs")

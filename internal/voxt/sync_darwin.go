@@ -73,10 +73,13 @@ import (
 
 var voxtSyncState struct {
 	sync.Mutex
-	ctx    context.Context
-	store  *store.Store
-	result Result
-	err    error
+	ctx          context.Context
+	store        *store.Store
+	result       Result
+	err          error
+	wantBackfill bool
+	dayApps      map[string]map[string]store.AppStats
+	appAudio     map[string]int64
 }
 
 func syncSQLite(ctx context.Context, path string, destination *store.Store) (Result, error) {
@@ -96,6 +99,14 @@ func syncSQLite(ctx context.Context, path string, destination *store.Store) (Res
 	voxtSyncState.store = destination
 	voxtSyncState.result = Result{}
 	voxtSyncState.err = nil
+	voxtSyncState.wantBackfill = destination.NeedsVoiceAppBackfill()
+	if voxtSyncState.wantBackfill {
+		voxtSyncState.dayApps = map[string]map[string]store.AppStats{}
+		voxtSyncState.appAudio = map[string]int64{}
+	} else {
+		voxtSyncState.dayApps = nil
+		voxtSyncState.appAudio = nil
+	}
 	var cError *C.char
 	code := C.kp_voxt_sync(uri, &cError)
 	result := voxtSyncState.result
@@ -106,11 +117,20 @@ func syncSQLite(ctx context.Context, path string, destination *store.Store) (Res
 	if cError != nil {
 		C.sqlite3_free(unsafe.Pointer(cError))
 	}
+	backfillDays := voxtSyncState.dayApps
+	backfillAudio := voxtSyncState.appAudio
+	wantBackfill := voxtSyncState.wantBackfill
 	voxtSyncState.ctx = nil
 	voxtSyncState.store = nil
+	voxtSyncState.dayApps = nil
+	voxtSyncState.appAudio = nil
+	voxtSyncState.wantBackfill = false
 	voxtSyncState.Unlock()
 	if code != 0 && err == nil {
 		err = errors.New("读取 Voxt 数据库失败")
+	}
+	if err == nil && wantBackfill {
+		destination.ApplyVoiceAppBackfill(backfillDays, backfillAudio)
 	}
 	if err == nil {
 		err = destination.Flush()
@@ -138,12 +158,28 @@ func kpVoxtRow(id *C.char, createdAt C.longlong, appName *C.char, appBundle *C.c
 	}
 	counts := store.CountText(text)
 	app := normalizeAppName(C.GoString(appName), C.GoString(appBundle))
-	added, err := state.store.AddVoiceCounts(rowID, time.UnixMilli(int64(createdAt)), app, counts, int64(audioMS))
+	at := time.UnixMilli(int64(createdAt))
+	alreadySynced := state.wantBackfill && state.store.HasVoxtID(rowID)
+	added, err := state.store.AddVoiceCounts(rowID, at, app, counts, int64(audioMS))
 	if err != nil {
 		state.err = err
 		return
 	}
 	state.result.Rows++
+	if alreadySynced {
+		date := at.Local().Format("2006-01-02")
+		perDay := state.dayApps[date]
+		if perDay == nil {
+			perDay = map[string]store.AppStats{}
+			state.dayApps[date] = perDay
+		}
+		a := perDay[app]
+		a.VoiceZh += counts.ZhChars
+		a.VoiceEnWords += counts.EnWords
+		a.AudioMS += int64(audioMS)
+		perDay[app] = a
+		state.appAudio[app] += int64(audioMS)
+	}
 	if added {
 		state.result.Added++
 		state.result.Characters += counts.ZhChars + counts.EnWords
