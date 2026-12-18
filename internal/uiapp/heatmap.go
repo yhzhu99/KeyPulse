@@ -112,7 +112,7 @@ func buildCalendarWindow(year int, today time.Time) calendarWindow {
 }
 
 func dayHasActivity(stats store.DayStats) bool {
-	return stats.Keystrokes > 0 || stats.Shortcuts > 0 || stats.OutputTotal() > 0
+	return stats.Keystrokes > 0 || stats.Shortcuts > 0 || stats.OutputTotal() > 0 || stats.AudioMS > 0
 }
 
 func parseDateYear(date string) (int, bool) {
@@ -198,27 +198,66 @@ func weekdayName(day time.Time) string {
 	return [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}[day.Weekday()]
 }
 
-func formatDaySummary(date string, snapshot store.Snapshot) string {
-	stats := snapshot.Days[date]
-	weekday := ""
-	if parsed, err := time.ParseInLocation("2006-01-02", date, time.Local); err == nil {
-		weekday = fmt.Sprintf("（%s）", weekdayName(parsed))
+func topAppForDay(day store.DayStats, metric string) string {
+	bestName := ""
+	bestVal := -1
+	for name, st := range day.Apps {
+		if !st.HasActivity() {
+			continue
+		}
+		v := metricAppValue(st, metric)
+		if v == 0 {
+			v = st.OutputTotal() + st.Keystrokes
+		}
+		if v > bestVal || (v == bestVal && name < bestName) {
+			bestVal = v
+			bestName = name
+		}
 	}
-	return fmt.Sprintf("%s%s · 产出 %s 字词（中文 %s · 英文 %s）· 击键 %s 次 · 快捷键 %s 次",
-		date, weekday,
-		formatNumber(stats.OutputTotal()),
-		formatNumber(stats.ZhTotal()),
-		formatNumber(stats.EnWordsTotal()),
-		formatNumber(stats.Keystrokes),
-		formatNumber(stats.Shortcuts))
+	return bestName
 }
 
-func formatCompactHoverTip(date string, value int, metric string) string {
+func buildDayTooltip(c *ui.Context, date, metric, appFilter string, snapshot store.Snapshot) richTooltip {
 	weekday := ""
 	if parsed, err := time.ParseInLocation("2006-01-02", date, time.Local); err == nil {
 		weekday = fmt.Sprintf("（%s）", weekdayName(parsed))
 	}
-	return fmt.Sprintf("%s%s · %s %s", date, weekday, formatNumber(value), metricUnit(metric))
+	title := date + weekday
+	day := snapshot.Days[date]
+
+	if appFilter != "" {
+		st := day.Apps[appFilter]
+		badge := fmt.Sprintf("%s · %s %s", appFilter, formatNumber(metricAppValue(st, metric)), metricUnit(metric))
+		if !st.HasActivity() {
+			return measureRichTooltip(c, title, appFilter+" · 无记录", nil)
+		}
+		rows := []tooltipRow{
+			{label: "中文", value: fmt.Sprintf("%s 字（Rime %s · 语音 %s）", formatNumber(st.ZhTotal()), formatNumber(st.ZhChars), formatNumber(st.VoiceZh))},
+			{label: "英文", value: fmt.Sprintf("%s 词（键盘 %s · 语音 %s）", formatNumber(st.EnWordsTotal()), formatNumber(st.EnWords), formatNumber(st.VoiceEnWords))},
+			{label: "击键 / 快捷键", value: fmt.Sprintf("%s 次 · %s 次", formatNumber(st.Keystrokes), formatNumber(st.Shortcuts))},
+		}
+		if st.AudioMS > 0 {
+			rows = append(rows, tooltipRow{label: "语音时长", value: formatAudioDuration(st.AudioMS)})
+		}
+		return measureRichTooltip(c, title, badge, rows)
+	}
+
+	badge := fmt.Sprintf("产出 %s 字词", formatNumber(day.OutputTotal()))
+	if !dayHasActivity(day) {
+		return measureRichTooltip(c, title, "无记录", nil)
+	}
+	rows := []tooltipRow{
+		{label: "中文", value: fmt.Sprintf("%s 字（Rime %s · 语音 %s）", formatNumber(day.ZhTotal()), formatNumber(day.RimeZh), formatNumber(day.VoiceZh))},
+		{label: "英文", value: fmt.Sprintf("%s 词（键盘 %s · 语音 %s）", formatNumber(day.EnWordsTotal()), formatNumber(day.KeyEnWords), formatNumber(day.VoiceEnWords))},
+		{label: "击键 / 快捷键", value: fmt.Sprintf("%s 次 · %s 次", formatNumber(day.Keystrokes), formatNumber(day.Shortcuts))},
+	}
+	if day.AudioMS > 0 {
+		rows = append(rows, tooltipRow{label: "语音时长", value: formatAudioDuration(day.AudioMS)})
+	}
+	if top := topAppForDay(day, metric); top != "" {
+		rows = append(rows, tooltipRow{label: "主力应用", value: top})
+	}
+	return measureRichTooltip(c, title, badge, rows)
 }
 
 type heatmapLayout struct {
@@ -334,13 +373,13 @@ func (l heatmapLayout) hitTest(localX, localY float32) (col, row int, ok bool) {
 	return col, row, true
 }
 
-func (a *App) renderHeatmapCard(c *ui.Context, today time.Time, availInnerW float32) {
+func (a *App) renderHeatmapCard(c *ui.Context, today time.Time, availInnerW float32, ps *periodSummary) {
 	todayKey := today.Format("2006-01-02")
 	years := a.cache.years
 	if !containsYear(years, a.Year) {
 		a.Year = 0
 	}
-	hc := a.cache.ensureHeatmap(a.Metric, a.Year, today)
+	hc := a.cache.ensureHeatmap(a.Metric, a.Year, a.Scope, a.Selected, a.SelectedApp, today)
 	tm := a.cache.ensureTextMetrics(c)
 
 	yearIdx := 0
@@ -357,20 +396,18 @@ func (a *App) renderHeatmapCard(c *ui.Context, today time.Time, availInnerW floa
 		a.heatHoverIdx = -1
 	}
 
-	var tipLabel string
-	var tipW, tipH float32
+	var hoverTip richTooltip
 	if a.heatHoverIdx >= 0 {
 		cell := hc.cells[a.heatHoverIdx]
 		if cell.inSpan && !cell.future {
-			tipLabel = formatCompactHoverTip(cell.key, cell.value, a.Metric)
-			tipW, tipH = c.MeasureText(0, ui.Span{Text: tipLabel, Size: 11})
+			hoverTip = buildDayTooltip(c, cell.key, a.Metric, a.SelectedApp, a.cache.snapshot)
 		}
 	}
 
 	ui.Column(c).
 		FillWidth().
-		Padding(14, 16).
-		Gap(10).
+		Padding(13, 16).
+		Gap(9).
 		Background(palette.surface).
 		Border(1, palette.border).
 		Radius(10).
@@ -388,11 +425,19 @@ func (a *App) renderHeatmapCard(c *ui.Context, today time.Time, availInnerW floa
 					if nextIdx != yearIdx && nextIdx >= 0 && nextIdx < len(years) {
 						nextYear := years[nextIdx]
 						a.Year = nextYear
-						a.heatHoverIdx = -1
-						if nextYear == 0 || nextYear == today.Year() {
-							a.Selected = todayKey
+						a.clearHovers()
+						if nextYear == 0 {
+							if a.Scope == ScopeYear {
+								a.Scope = ScopeAll
+							}
 						} else {
-							a.Selected = latestActiveDayInYear(a.cache.snapshot, nextYear, a.Metric, today)
+							if nextYear == today.Year() {
+								a.Selected = todayKey
+								a.followToday = true
+							} else {
+								a.Selected = latestActiveDayInYear(a.cache.snapshot, nextYear, a.Metric, today)
+								a.followToday = false
+							}
 						}
 					}
 				} else {
@@ -433,7 +478,7 @@ func (a *App) renderHeatmapCard(c *ui.Context, today time.Time, availInnerW floa
 						}
 						idx := col*7 + row
 						if idx >= 0 && idx < len(hc.cells) && hc.cells[idx].inSpan && !hc.cells[idx].future {
-							a.Selected = hc.cells[idx].key
+							a.selectDate(hc.cells[idx].key, todayKey)
 							return true
 						}
 						return false
@@ -487,8 +532,12 @@ func (a *App) renderHeatmapCard(c *ui.Context, today time.Time, availInnerW floa
 								p.Fill(rect, palette.futureCell, l.radius)
 								continue
 							}
-							p.Fill(rect, ramp[cell.level], l.radius)
-							if cell.key == a.Selected {
+							fill := ramp[cell.level]
+							if !cell.inActive {
+								fill = ui.RGBA(fill.R, fill.G, fill.B, 0.30)
+							}
+							p.Fill(rect, fill, l.radius)
+							if a.Scope == ScopeDay && cell.key == a.Selected {
 								selectedIdx = idx
 							}
 						}
@@ -506,20 +555,20 @@ func (a *App) renderHeatmapCard(c *ui.Context, today time.Time, availInnerW floa
 					}
 				}).
 				DrawOver(func(p *ui.Painter, r ui.Rect) {
-					if tipLabel == "" || a.heatHoverIdx < 0 || a.heatHoverIdx >= len(hc.cells) {
+					if hoverTip.title == "" || a.heatHoverIdx < 0 || a.heatHoverIdx >= len(hc.cells) {
 						return
 					}
 					l := computeHeatmapLayout(r.W, hc.cal.weeks)
 					col, row := a.heatHoverIdx/7, a.heatHoverIdx%7
 					anchor := l.cellRect(r, col, row)
-					drawFloatingTooltip(p, r, anchor, tipLabel, tipW, tipH, 11)
+					drawRichTooltip(p, r, anchor, hoverTip)
 				})
 			if !canvasBox.Hovered() {
 				a.heatHoverIdx = -1
 			}
 
 			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, a.cache.ensureSelectedSummary(a.Selected)).
+				ui.Text(c, ps.footerText).
 					Grow(1).
 					MinWidth(0).
 					FontSize(11).

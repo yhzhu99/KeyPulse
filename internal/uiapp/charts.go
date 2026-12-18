@@ -34,26 +34,67 @@ func metricHourValue(h store.HourStats, m string) int {
 	}
 }
 
-func (a *App) renderHourChart(c *ui.Context) {
-	hc := a.cache.ensureHours(a.Metric, a.Selected)
+func buildHourTooltip(c *ui.Context, title string, st store.HourStats, activeDays int, metric string, multiDay bool) richTooltip {
+	hasAny := st.Keystrokes > 0 || st.Shortcuts > 0 || st.OutputTotal() > 0 || st.AudioMS > 0
+	if !hasAny {
+		return measureRichTooltip(c, title, "无记录", nil)
+	}
+	badge := fmt.Sprintf("产出 %s 字词", formatNumber(st.OutputTotal()))
+	if metric != "写作产出" {
+		badge = fmt.Sprintf("%s %s", formatNumber(metricHourValue(st, metric)), metricUnit(metric))
+	}
+	rows := []tooltipRow{
+		{label: "中文", value: fmt.Sprintf("%s 字（Rime %s · 语音 %s）", formatNumber(st.ZhTotal()), formatNumber(st.RimeZh), formatNumber(st.VoiceZh))},
+		{label: "英文", value: fmt.Sprintf("%s 词（键盘 %s · 语音 %s）", formatNumber(st.EnWordsTotal()), formatNumber(st.KeyEnWords), formatNumber(st.VoiceEnWords))},
+		{label: "击键 / 快捷键", value: fmt.Sprintf("%s 次 · %s 次", formatNumber(st.Keystrokes), formatNumber(st.Shortcuts))},
+	}
+	if st.AudioMS > 0 {
+		rows = append(rows, tooltipRow{label: "语音时长", value: formatAudioDuration(st.AudioMS)})
+	}
+	if multiDay && activeDays > 1 {
+		avg := metricHourValue(st, metric) / activeDays
+		rows = append(rows, tooltipRow{label: "活跃 / 日均", value: fmt.Sprintf("%d 天 · 日均 %s %s", activeDays, formatNumber(avg), metricUnit(metric))})
+	}
+	return measureRichTooltip(c, title, badge, rows)
+}
+
+func buildAppBarTooltip(c *ui.Context, appName string, bar appTrendBar, metric string) richTooltip {
+	st := bar.stats
+	if !st.HasActivity() {
+		return measureRichTooltip(c, bar.title, appName+" · 无记录", nil)
+	}
+	badge := fmt.Sprintf("%s %s", formatNumber(metricAppValue(st, metric)), metricUnit(metric))
+	rows := []tooltipRow{
+		{label: "中文", value: fmt.Sprintf("%s 字（Rime %s · 语音 %s）", formatNumber(st.ZhTotal()), formatNumber(st.ZhChars), formatNumber(st.VoiceZh))},
+		{label: "英文", value: fmt.Sprintf("%s 词（键盘 %s · 语音 %s）", formatNumber(st.EnWordsTotal()), formatNumber(st.EnWords), formatNumber(st.VoiceEnWords))},
+		{label: "击键 / 快捷键", value: fmt.Sprintf("%s 次 · %s 次", formatNumber(st.Keystrokes), formatNumber(st.Shortcuts))},
+	}
+	if st.AudioMS > 0 {
+		rows = append(rows, tooltipRow{label: "语音时长", value: formatAudioDuration(st.AudioMS)})
+	}
+	if bar.isMonth && bar.activeDays > 0 {
+		rows = append(rows, tooltipRow{label: "活跃天数", value: fmt.Sprintf("%d 天", bar.activeDays)})
+	}
+	return measureRichTooltip(c, bar.title, badge, rows)
+}
+
+func (a *App) renderHourChart(c *ui.Context, today time.Time) {
+	hc := a.cache.ensureHours(a.Scope, a.Selected, a.Metric, today)
 	tm := a.cache.ensureTextMetrics(c)
 
-	var tipLabel string
-	var tipW, tipH float32
+	var hoverTip richTooltip
 	if a.hourHoverIdx >= 0 && a.hourHoverIdx < 24 {
-		v := hc.values[a.hourHoverIdx]
-		tipLabel = fmt.Sprintf("%02d:00–%02d:00 · %s %s", a.hourHoverIdx, (a.hourHoverIdx+1)%24, formatNumber(v), metricUnit(a.Metric))
-		tipW, tipH = c.MeasureText(0, ui.Span{Text: tipLabel, Size: 11})
+		h := a.hourHoverIdx
+		title := fmt.Sprintf("%02d:00–%02d:00", h, (h+1)%24)
+		hoverTip = buildHourTooltip(c, title, hc.stats[h], hc.activeDays[h], a.Metric, a.Scope != ScopeDay)
 	}
-	var peakLabel string
 	var peakW float32
-	if hc.peak > 0 {
-		peakLabel = fmt.Sprintf("峰值 %s", formatNumber(hc.peak))
-		peakW, _ = c.MeasureText(0, ui.Span{Text: peakLabel, Size: 9.5})
+	if hc.peakLabel != "" {
+		peakW, _ = c.MeasureText(0, ui.Span{Text: hc.peakLabel, Size: 9.5})
 	}
 	var emptyW, emptyH float32
 	if hc.total == 0 {
-		emptyW, emptyH = c.MeasureText(0, ui.Span{Text: "该日暂无记录", Size: 12})
+		emptyW, emptyH = c.MeasureText(0, ui.Span{Text: "该时段暂无记录", Size: 12})
 	}
 
 	box := ui.Box(c).
@@ -83,8 +124,8 @@ func (a *App) renderHourChart(c *ui.Context) {
 			if r.W <= 0 || r.H <= 32 {
 				return
 			}
-			const topPad = float32(16)
-			const axisGap = float32(6)
+			const topPad = float32(15)
+			const axisGap = float32(5)
 			axisH := tm.hourTickH
 			if axisH < 11 {
 				axisH = 11
@@ -100,8 +141,8 @@ func (a *App) renderHourChart(c *ui.Context) {
 			p.Line(r.X, plotTop, r.X+r.W, plotTop, 1, palette.gridLine)
 			p.Line(r.X, plotTop+plotH*0.5, r.X+r.W, plotTop+plotH*0.5, 1, palette.gridLine)
 			p.Line(r.X, baselineY, r.X+r.W, baselineY, 1, palette.border)
-			if peakLabel != "" {
-				p.Text(r.X+r.W-peakW, r.Y+1, peakLabel, 9.5, palette.muted)
+			if hc.peakLabel != "" {
+				p.Text(r.X+r.W-peakW, r.Y+1, hc.peakLabel, 9.5, palette.muted)
 			}
 
 			slotW := r.W / 24
@@ -121,6 +162,7 @@ func (a *App) renderHourChart(c *ui.Context) {
 			if len(ramp) == 0 {
 				ramp = heatRamps["写作产出"]
 			}
+			stacked := a.Metric == "写作产出"
 
 			for h := 0; h < 24; h++ {
 				slotX := r.X + float32(h)*slotW
@@ -130,15 +172,44 @@ func (a *App) renderHourChart(c *ui.Context) {
 				}
 				v := hc.values[h]
 				if v <= 0 {
-					p.Fill(ui.Rect{X: barX, Y: baselineY - 2, W: barW, H: 2}, palette.track, 1)
+					st := hc.stats[h]
+					if st.Keystrokes > 0 || st.Shortcuts > 0 {
+						// Subtle tick indicating non-text physical activity in this hour.
+						p.Fill(ui.Rect{X: barX, Y: baselineY - 3, W: barW, H: 3}, ui.RGB(148, 163, 184), 1.5)
+					} else {
+						p.Fill(ui.Rect{X: barX, Y: baselineY - 2, W: barW, H: 2}, palette.track, 1)
+					}
 					continue
 				}
 				bh := float32(v) / float32(peak) * (plotH - 3)
 				if bh < 3 {
 					bh = 3
 				}
-				level := scaledDayLevel(v, peak)
-				p.Fill(ui.Rect{X: barX, Y: baselineY - bh, W: barW, H: bh}, ramp[level], 2.5)
+				if stacked {
+					kv := hc.keyOutput[h]
+					vv := hc.voiceOutput[h]
+					switch {
+					case kv > 0 && vv > 0:
+						kh := bh * float32(kv) / float32(v)
+						if kh < 2 {
+							kh = 2
+						}
+						vh := bh - kh
+						if vh < 2 {
+							vh = 2
+							kh = max(bh-vh, 1)
+						}
+						p.Fill(ui.Rect{X: barX, Y: baselineY - bh, W: barW, H: bh}, palette.voiceBar, 2.5)
+						p.Fill(ui.Rect{X: barX, Y: baselineY - kh, W: barW, H: kh}, palette.accent, 2)
+					case vv > 0:
+						p.Fill(ui.Rect{X: barX, Y: baselineY - bh, W: barW, H: bh}, palette.voiceBar, 2.5)
+					default:
+						p.Fill(ui.Rect{X: barX, Y: baselineY - bh, W: barW, H: bh}, palette.accent, 2.5)
+					}
+				} else {
+					level := scaledDayLevel(v, peak)
+					p.Fill(ui.Rect{X: barX, Y: baselineY - bh, W: barW, H: bh}, ramp[level], 2.5)
+				}
 			}
 
 			// Clean evenly-spaced hour ticks along the baseline.
@@ -157,15 +228,15 @@ func (a *App) renderHourChart(c *ui.Context) {
 			}
 
 			if hc.total == 0 {
-				p.Text(r.X+(r.W-emptyW)/2, plotTop+(plotH-emptyH)/2, "该日暂无记录", 12, palette.muted)
+				p.Text(r.X+(r.W-emptyW)/2, plotTop+(plotH-emptyH)/2, "该时段暂无记录", 12, palette.muted)
 			}
 		}).
 		DrawOver(func(p *ui.Painter, r ui.Rect) {
-			if tipLabel == "" || a.hourHoverIdx < 0 || a.hourHoverIdx >= 24 || r.W <= 0 {
+			if hoverTip.title == "" || a.hourHoverIdx < 0 || a.hourHoverIdx >= 24 || r.W <= 0 {
 				return
 			}
-			const topPad = float32(16)
-			const axisGap = float32(6)
+			const topPad = float32(15)
+			const axisGap = float32(5)
 			axisH := tm.hourTickH
 			if axisH < 11 {
 				axisH = 11
@@ -176,7 +247,7 @@ func (a *App) renderHourChart(c *ui.Context) {
 			slotW := r.W / 24
 			peak := max(hc.peak, 1)
 			v := hc.values[a.hourHoverIdx]
-			bh := float32(2)
+			bh := float32(3)
 			if v > 0 {
 				bh = max(3, float32(v)/float32(peak)*(plotH-3))
 			}
@@ -186,23 +257,22 @@ func (a *App) renderHourChart(c *ui.Context) {
 				W: slotW,
 				H: bh,
 			}
-			drawFloatingTooltip(p, r, anchor, tipLabel, tipW, tipH, 11)
+			drawRichTooltip(p, r, anchor, hoverTip)
 		})
 	if !box.Hovered() {
 		a.hourHoverIdx = -1
 	}
 }
 
-func (a *App) renderMatrixChart(c *ui.Context) {
-	mc := a.cache.ensureMatrix(a.Metric)
+func (a *App) renderMatrixChart(c *ui.Context, today time.Time) {
+	mc := a.cache.ensureMatrix(a.Scope, a.Selected, a.Year, a.Metric, today)
 	tm := a.cache.ensureTextMetrics(c)
 
-	var tipLabel string
-	var tipW, tipH float32
+	var hoverTip richTooltip
 	if a.matrixHoverW >= 0 && a.matrixHoverW < 7 && a.matrixHoverH >= 0 && a.matrixHoverH < 24 {
-		v := mc.values[a.matrixHoverW][a.matrixHoverH]
-		tipLabel = fmt.Sprintf("%s %02d:00 · %s %s", weekdays[a.matrixHoverW], a.matrixHoverH, formatNumber(v), metricUnit(a.Metric))
-		tipW, tipH = c.MeasureText(0, ui.Span{Text: tipLabel, Size: 11})
+		w, h := a.matrixHoverW, a.matrixHoverH
+		title := fmt.Sprintf("%s %02d:00–%02d:00", weekdays[w], h, (h+1)%24)
+		hoverTip = buildHourTooltip(c, title, mc.stats[w][h], mc.activeDays[w][h], a.Metric, true)
 	}
 
 	const labelW = float32(24)
@@ -304,7 +374,7 @@ func (a *App) renderMatrixChart(c *ui.Context) {
 			}
 		}).
 		DrawOver(func(p *ui.Painter, r ui.Rect) {
-			if tipLabel == "" || a.matrixHoverW < 0 || a.matrixHoverH < 0 || r.W <= 0 {
+			if hoverTip.title == "" || a.matrixHoverW < 0 || a.matrixHoverH < 0 || r.W <= 0 {
 				return
 			}
 			gridX, gridY, cellW, cellH := gridGeom(r)
@@ -314,9 +384,224 @@ func (a *App) renderMatrixChart(c *ui.Context) {
 				W: cellW,
 				H: cellH,
 			}
-			drawFloatingTooltip(p, r, anchor, tipLabel, tipW, tipH, 11)
+			drawRichTooltip(p, r, anchor, hoverTip)
 		})
 	if !box.Hovered() {
 		a.matrixHoverW, a.matrixHoverH = -1, -1
+	}
+}
+
+func (a *App) renderAppTrendChart(c *ui.Context, today time.Time) {
+	todayKey := today.Format("2006-01-02")
+	atc := a.cache.ensureAppTrend(a.Scope, a.Selected, a.Metric, a.SelectedApp, today)
+	tm := a.cache.ensureTextMetrics(c)
+
+	n := len(atc.bars)
+	if a.appTrendHover >= n {
+		a.appTrendHover = -1
+	}
+	var hoverTip richTooltip
+	if a.appTrendHover >= 0 && a.appTrendHover < n {
+		hoverTip = buildAppBarTooltip(c, a.SelectedApp, atc.bars[a.appTrendHover], a.Metric)
+	}
+	var peakW float32
+	if atc.peakLabel != "" {
+		peakW, _ = c.MeasureText(0, ui.Span{Text: atc.peakLabel, Size: 9.5})
+	}
+	var emptyW, emptyH float32
+	if atc.total == 0 {
+		emptyW, emptyH = c.MeasureText(0, ui.Span{Text: "该应用在此范围暂无按日记录", Size: 12})
+	}
+
+	box := ui.Box(c).
+		Key("app-trend-canvas").
+		Grow(1).
+		FillWidth().
+		Cursor(ui.CursorPointer).
+		HandleInput(func(ev ui.InputEvent) bool {
+			if n <= 0 || a.appTrendRect.W <= 0 {
+				return false
+			}
+			slotW := a.appTrendRect.W / float32(n)
+			switch ev.Kind {
+			case ui.InputPointerMove:
+				next := -1
+				if ev.X >= 0 && ev.X < a.appTrendRect.W && ev.Y >= 0 && ev.Y < a.appTrendRect.H {
+					idx := int(ev.X / slotW)
+					if idx >= 0 && idx < n {
+						next = idx
+					}
+				}
+				if next != a.appTrendHover {
+					a.appTrendHover = next
+					return true
+				}
+			case ui.InputPointerDown:
+				if ev.Button != 0 {
+					return false
+				}
+				idx := int(ev.X / slotW)
+				if idx >= 0 && idx < n {
+					bar := atc.bars[idx]
+					if bar.isMonth {
+						target := bar.key + "-01"
+						if bar.key == todayKey[:7] {
+							target = todayKey
+							a.followToday = true
+						} else {
+							a.followToday = false
+						}
+						a.Selected = target
+						a.Scope = ScopeMonth
+						a.clearHovers()
+						return true
+					}
+					if bar.key <= todayKey {
+						a.selectDate(bar.key, todayKey)
+						return true
+					}
+				}
+			}
+			return false
+		}).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			a.appTrendRect = r
+			if r.W <= 0 || r.H <= 32 || n == 0 {
+				return
+			}
+			const topPad = float32(15)
+			const axisGap = float32(5)
+			axisH := tm.hourTickH
+			if axisH < 11 {
+				axisH = 11
+			}
+			plotTop := r.Y + topPad
+			plotH := max(r.H-topPad-axisGap-axisH, 28)
+			baselineY := plotTop + plotH
+
+			p.Line(r.X, plotTop, r.X+r.W, plotTop, 1, palette.gridLine)
+			p.Line(r.X, plotTop+plotH*0.5, r.X+r.W, plotTop+plotH*0.5, 1, palette.gridLine)
+			p.Line(r.X, baselineY, r.X+r.W, baselineY, 1, palette.border)
+			if atc.peakLabel != "" {
+				p.Text(r.X+r.W-peakW, r.Y+1, atc.peakLabel, 9.5, palette.muted)
+			}
+
+			slotW := r.W / float32(n)
+			barW := float32(math.Floor(float64(slotW * 0.62)))
+			if barW < 4 {
+				barW = 4
+			}
+			if barW > 18 {
+				barW = 18
+			}
+			peak := max(atc.peak, 1)
+			ramp := heatRamps[a.Metric]
+			if len(ramp) == 0 {
+				ramp = heatRamps["写作产出"]
+			}
+			stacked := a.Metric == "写作产出"
+
+			for i, bar := range atc.bars {
+				slotX := r.X + float32(i)*slotW
+				barX := slotX + (slotW-barW)/2
+				if i == a.appTrendHover {
+					p.Fill(ui.Rect{X: slotX + 1, Y: plotTop, W: max(slotW-2, 2), H: plotH}, ui.RGBA(37, 99, 235, 0.06), 3)
+				}
+				v := bar.value
+				if v <= 0 {
+					if bar.stats.HasActivity() {
+						p.Fill(ui.Rect{X: barX, Y: baselineY - 3, W: barW, H: 3}, ui.RGB(148, 163, 184), 1.5)
+					} else {
+						p.Fill(ui.Rect{X: barX, Y: baselineY - 2, W: barW, H: 2}, palette.track, 1)
+					}
+					continue
+				}
+				bh := max(3, float32(v)/float32(peak)*(plotH-3))
+				barRect := ui.Rect{X: barX, Y: baselineY - bh, W: barW, H: bh}
+				if stacked {
+					kv := bar.stats.ZhChars + bar.stats.EnWords
+					vv := bar.stats.VoiceTotal()
+					switch {
+					case kv > 0 && vv > 0:
+						kh := max(2, bh*float32(kv)/float32(v))
+						if bh-kh < 2 {
+							kh = max(bh-2, 1)
+						}
+						p.Fill(barRect, palette.voiceBar, 2.5)
+						p.Fill(ui.Rect{X: barX, Y: baselineY - kh, W: barW, H: kh}, palette.accent, 2)
+					case vv > 0:
+						p.Fill(barRect, palette.voiceBar, 2.5)
+					default:
+						p.Fill(barRect, palette.accent, 2.5)
+					}
+				} else {
+					p.Fill(barRect, ramp[scaledDayLevel(v, peak)], 2.5)
+				}
+				if bar.selected {
+					p.Stroke(barRect, palette.ink, 2.5, 1.2)
+				}
+			}
+
+			// Evenly spaced X ticks (~6 labels max).
+			tickY := baselineY + axisGap
+			step := 1
+			if n > 12 {
+				step = 5
+			} else if n > 8 {
+				step = 2
+			}
+			for i := 0; i < n; i++ {
+				if i != 0 && i != n-1 && i%step != 0 {
+					continue
+				}
+				if i != n-1 && n-1-i < step/2+1 && n > 12 {
+					continue
+				}
+				label := atc.bars[i].tick
+				tw, _ := p.MeasureText(0, ui.Span{Text: label, Size: 9.5})
+				tx := r.X + (float32(i)+0.5)*slotW - tw/2
+				if tx < r.X {
+					tx = r.X
+				}
+				if tx+tw > r.X+r.W {
+					tx = r.X + r.W - tw
+				}
+				p.Text(tx, tickY, label, 9.5, palette.muted)
+			}
+
+			if atc.total == 0 {
+				p.Text(r.X+(r.W-emptyW)/2, plotTop+(plotH-emptyH)/2, "该应用在此范围暂无按日记录", 12, palette.muted)
+			}
+		}).
+		DrawOver(func(p *ui.Painter, r ui.Rect) {
+			if hoverTip.title == "" || a.appTrendHover < 0 || a.appTrendHover >= n || r.W <= 0 {
+				return
+			}
+			const topPad = float32(15)
+			const axisGap = float32(5)
+			axisH := tm.hourTickH
+			if axisH < 11 {
+				axisH = 11
+			}
+			plotTop := r.Y + topPad
+			plotH := max(r.H-topPad-axisGap-axisH, 28)
+			baselineY := plotTop + plotH
+			slotW := r.W / float32(n)
+			peak := max(atc.peak, 1)
+			v := atc.bars[a.appTrendHover].value
+			bh := float32(3)
+			if v > 0 {
+				bh = max(3, float32(v)/float32(peak)*(plotH-3))
+			}
+			anchor := ui.Rect{
+				X: r.X + float32(a.appTrendHover)*slotW,
+				Y: baselineY - bh,
+				W: slotW,
+				H: bh,
+			}
+			drawRichTooltip(p, r, anchor, hoverTip)
+		})
+	if !box.Hovered() {
+		a.appTrendHover = -1
 	}
 }

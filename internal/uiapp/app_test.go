@@ -145,6 +145,126 @@ func TestHeatmapHoverAndClickSelectsDay(t *testing.T) {
 	if a.Selected != wantKey {
 		t.Fatalf("Selected after click = %q, want %q", a.Selected, wantKey)
 	}
+	// Selecting a historical day must update top KPIs from 今日 to 当日 and reflect that day's apps.
+	tt.Frame()
+	if !tt.HasText("当日中文") || !tt.HasText("当日语音") {
+		t.Fatalf("historical selection did not update KPI titles to 当日: texts=%v", tt.Texts())
+	}
+	if !tt.HasText("WeChat") {
+		t.Fatalf("historical selection did not filter Apps card to yesterday's app WeChat: texts=%v", tt.Texts())
+	}
+}
+
+func TestDashboardTimeScopesAndAppDrillDown(t *testing.T) {
+	s, _ := store.New(filepath.Join(t.TempDir(), "x"))
+	now := time.Now().Local()
+	yesterday := now.AddDate(0, 0, -1)
+	_ = s.AddRimeCommit(now, "Rex", 300, 15, 60)
+	_ = s.AddKeystroke(now, "Rex")
+	_ = s.AddShortcut(now, "Rex", "⌘C")
+	_, _ = s.AddVoiceCounts("v-today", now, "Rex", store.TextCounts{ZhChars: 50, EnWords: 5}, 65_000)
+	_ = s.AddRimeCommit(yesterday, "WeChat", 120, 4, 20)
+	_ = s.AddKeystroke(yesterday, "WeChat")
+	_ = s.AddShortcut(yesterday, "WeChat", "⌘V")
+
+	a := New(s)
+	tt := ui.NewTester(a.View, 980, 720)
+	if !tt.HasText("今日中文") || !tt.HasText("今日语音") {
+		t.Fatalf("missing Today KPI titles: %v", tt.Texts())
+	}
+	if !tt.HasText("时长 1分5秒 · 快捷键 1") {
+		t.Fatalf("missing voice duration and shortcuts detail: %v", tt.Texts())
+	}
+
+	// Switch scope to 月 / 年 / 全部 and verify dynamic KPI titles.
+	a.Scope = ScopeMonth
+	tt.Frame()
+	if !tt.HasText("本月中文") || !tt.HasText("本月语音") {
+		t.Fatalf("ScopeMonth KPI titles missing: %v", tt.Texts())
+	}
+	a.Scope = ScopeYear
+	tt.Frame()
+	if !tt.HasText("今年中文") || !tt.HasText("今年语音") {
+		t.Fatalf("ScopeYear KPI titles missing: %v", tt.Texts())
+	}
+	a.Scope = ScopeAll
+	tt.Frame()
+	if !tt.HasText("累计中文") || !tt.HasText("累计语音") {
+		t.Fatalf("ScopeAll KPI titles missing: %v", tt.Texts())
+	}
+
+	// App drill-down: selecting WeChat updates left card to 应用逐日统计 and filters KPIs.
+	a.SelectedApp = "WeChat"
+	tt.Frame()
+	if !tt.HasText("应用逐日统计") || !tt.HasText("应用 · WeChat") {
+		t.Fatalf("app drill-down UI missing: %v", tt.Texts())
+	}
+	if a.cache.appTrend.total == 0 {
+		t.Fatalf("expected non-zero app trend total for WeChat")
+	}
+	// Year scope for an app produces 12 monthly bars.
+	a.Scope = ScopeYear
+	tt.Frame()
+	if len(a.cache.appTrend.bars) != 12 {
+		t.Fatalf("ScopeYear app trend bars = %d, want 12", len(a.cache.appTrend.bars))
+	}
+}
+
+func TestDashboardStalePermissionBannerAndMidnightRollover(t *testing.T) {
+	s, _ := store.New(filepath.Join(t.TempDir(), "x"))
+	a := New(s)
+	a.KeyboardStatus = func() string { return "需重授" }
+	tt := ui.NewTester(a.View, 980, 720)
+	if !tt.HasText("打开输入监控") {
+		t.Fatalf("missing stale permission banner action: %v", tt.Texts())
+	}
+
+	// Midnight rollover advances Selected automatically when following today.
+	a.lastTodayKey = "2026-12-18"
+	a.Selected = "2026-12-18"
+	a.followToday = true
+	a.syncTodayRollover("2026-12-19")
+	if a.Selected != "2026-12-19" {
+		t.Fatalf("midnight rollover did not advance Selected: got %q", a.Selected)
+	}
+	// Pinned historical date stays pinned across midnight.
+	a.selectDate("2026-12-15", "2026-12-19")
+	a.syncTodayRollover("2026-12-20")
+	if a.Selected != "2026-12-15" {
+		t.Fatalf("pinned historical date changed on rollover: got %q", a.Selected)
+	}
+}
+
+func TestRichTooltipsIncludeFullMultiMetricBreakdown(t *testing.T) {
+	s, _ := store.New(filepath.Join(t.TempDir(), "x"))
+	at := time.Date(2026, 12, 17, 14, 10, 0, 0, time.Local)
+	_ = s.AddKeystroke(at, "Rex")
+	_ = s.AddShortcut(at, "Rex", "⌘A")
+	_ = s.AddRimeCommit(at, "Rex", 80, 12, 50)
+	_, _ = s.AddVoiceCounts("v-1", at, "Rex", store.TextCounts{ZhChars: 20, EnWords: 3}, 125_000)
+
+	a := New(s)
+	a.selectDate("2026-12-17", "2026-12-19")
+	tt := ui.NewTester(a.View, 980, 720)
+	tt.Frame()
+
+	// Hover hour 14 in the 24h chart and verify rich tooltip data covers all dimensions.
+	if a.hourRect.W <= 0 {
+		t.Fatalf("hour chart rect empty")
+	}
+	hx := a.hourRect.X + (14.5/24.0)*a.hourRect.W
+	hy := a.hourRect.Y + a.hourRect.H/2
+	tt.Move(hx, hy)
+	if a.hourHoverIdx != 14 {
+		t.Fatalf("hourHoverIdx = %d, want 14", a.hourHoverIdx)
+	}
+	hc := a.cache.hours
+	if hc.stats[14].Keystrokes != 1 || hc.stats[14].Shortcuts != 1 || hc.stats[14].AudioMS != 125_000 {
+		t.Fatalf("hour 14 stats incomplete: %+v", hc.stats[14])
+	}
+	if formatAudioDuration(125_000) != "2分5秒" {
+		t.Fatalf("formatAudioDuration(125000) = %q", formatAudioDuration(125_000))
+	}
 }
 
 func TestYesterdayComparison(t *testing.T) {
