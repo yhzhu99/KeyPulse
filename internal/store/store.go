@@ -22,15 +22,16 @@ const (
 )
 
 type DayStats struct {
-	Keystrokes     int            `json:"keystrokes"`
-	Shortcuts      int            `json:"shortcuts"`
-	RimeZh         int            `json:"rime_zh"`
-	KeyEnWords     int            `json:"key_en_words"`
-	VoiceZh        int            `json:"voice_zh"`
-	VoiceEnWords   int            `json:"voice_en_words"`
-	AudioMS        int64          `json:"audio_ms"`
-	Hours          [24]HourStats  `json:"hours"`
-	ShortcutCounts map[string]int `json:"shortcut_counts,omitempty"`
+	Keystrokes     int                 `json:"keystrokes"`
+	Shortcuts      int                 `json:"shortcuts"`
+	RimeZh         int                 `json:"rime_zh"`
+	KeyEnWords     int                 `json:"key_en_words"`
+	VoiceZh        int                 `json:"voice_zh"`
+	VoiceEnWords   int                 `json:"voice_en_words"`
+	AudioMS        int64               `json:"audio_ms"`
+	Hours          [24]HourStats       `json:"hours"`
+	ShortcutCounts map[string]int      `json:"shortcut_counts,omitempty"`
+	Apps           map[string]AppStats `json:"apps,omitempty"`
 }
 
 type HourStats struct {
@@ -53,21 +54,30 @@ func (h HourStats) OutputTotal() int  { return h.ZhTotal() + h.EnWordsTotal() }
 func (h HourStats) VoiceTotal() int   { return h.VoiceZh + h.VoiceEnWords }
 
 type AppStats struct {
-	Keystrokes   int `json:"keystrokes"`
-	ZhChars      int `json:"zh_chars"`
-	EnWords      int `json:"en_words"`
-	VoiceZh      int `json:"voice_zh"`
-	VoiceEnWords int `json:"voice_en_words"`
+	Keystrokes   int   `json:"keystrokes"`
+	Shortcuts    int   `json:"shortcuts,omitempty"`
+	ZhChars      int   `json:"zh_chars"`
+	EnWords      int   `json:"en_words"`
+	VoiceZh      int   `json:"voice_zh"`
+	VoiceEnWords int   `json:"voice_en_words"`
+	AudioMS      int64 `json:"audio_ms,omitempty"`
 }
 
-func (a AppStats) OutputTotal() int { return a.ZhChars + a.EnWords + a.VoiceZh + a.VoiceEnWords }
+func (a AppStats) ZhTotal() int      { return a.ZhChars + a.VoiceZh }
+func (a AppStats) EnWordsTotal() int { return a.EnWords + a.VoiceEnWords }
+func (a AppStats) VoiceTotal() int   { return a.VoiceZh + a.VoiceEnWords }
+func (a AppStats) OutputTotal() int  { return a.ZhChars + a.EnWords + a.VoiceZh + a.VoiceEnWords }
+func (a AppStats) HasActivity() bool {
+	return a.Keystrokes > 0 || a.Shortcuts > 0 || a.OutputTotal() > 0 || a.AudioMS > 0
+}
 
 type Snapshot struct {
-	Version   int                 `json:"version"`
-	Days      map[string]DayStats `json:"days"`
-	Shortcuts map[string]int      `json:"shortcuts"`
-	Apps      map[string]AppStats `json:"apps"`
-	VoxtIDs   map[string]bool     `json:"voxt_ids"`
+	Version             int                 `json:"version"`
+	Days                map[string]DayStats `json:"days"`
+	Shortcuts           map[string]int      `json:"shortcuts"`
+	Apps                map[string]AppStats `json:"apps"`
+	VoxtIDs             map[string]bool     `json:"voxt_ids"`
+	VoiceAppsBackfilled bool                `json:"voice_apps_backfilled,omitempty"`
 }
 
 type Store struct {
@@ -85,9 +95,16 @@ func New(path string) (*Store, error) {
 	if path == "" {
 		path = DefaultPath()
 	}
-	s := &Store{path: path, data: Snapshot{Version: CurrentVersion, Days: map[string]DayStats{}, Shortcuts: map[string]int{}, Apps: map[string]AppStats{}, VoxtIDs: map[string]bool{}}}
+	s := &Store{path: path, data: Snapshot{
+		Version:   CurrentVersion,
+		Days:      map[string]DayStats{},
+		Shortcuts: map[string]int{},
+		Apps:      map[string]AppStats{},
+		VoxtIDs:   map[string]bool{},
+	}}
 	contents, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		s.data.VoiceAppsBackfilled = true
 		return s, nil
 	}
 	if err != nil {
@@ -138,9 +155,20 @@ func (s *Store) migrate() {
 		s.data.VoxtIDs = map[string]bool{}
 		s.data.Version = CurrentVersion
 	}
+	if len(s.data.VoxtIDs) == 0 {
+		s.data.VoiceAppsBackfilled = true
+	}
 	for date, day := range s.data.Days {
+		changed := false
 		if day.ShortcutCounts == nil {
 			day.ShortcutCounts = map[string]int{}
+			changed = true
+		}
+		if day.Apps == nil {
+			day.Apps = map[string]AppStats{}
+			changed = true
+		}
+		if changed {
 			s.data.Days[date] = day
 		}
 	}
@@ -160,39 +188,55 @@ func normalizeAppName(app, fallback string) string {
 
 func mergeAppStats(dst, src AppStats) AppStats {
 	dst.Keystrokes += src.Keystrokes
+	dst.Shortcuts += src.Shortcuts
 	dst.ZhChars += src.ZhChars
 	dst.EnWords += src.EnWords
 	dst.VoiceZh += src.VoiceZh
 	dst.VoiceEnWords += src.VoiceEnWords
+	dst.AudioMS += src.AudioMS
 	return dst
+}
+
+func cleanupAppMap(apps map[string]AppStats) bool {
+	if len(apps) == 0 {
+		return false
+	}
+	changed := false
+	for _, key := range []string{"", "未知应用", "未命名应用"} {
+		stats, ok := apps[key]
+		if !ok {
+			continue
+		}
+		delete(apps, key)
+		changed = true
+		if !stats.HasActivity() {
+			continue
+		}
+		target := AppSourceOther
+		switch {
+		case stats.Keystrokes == 0 && stats.Shortcuts == 0 && stats.VoiceZh == 0 && stats.VoiceEnWords == 0 && (stats.ZhChars > 0 || stats.EnWords > 0):
+			target = AppSourceRime
+		case stats.Keystrokes == 0 && stats.Shortcuts == 0 && stats.ZhChars == 0 && stats.EnWords == 0 && (stats.VoiceZh > 0 || stats.VoiceEnWords > 0 || stats.AudioMS > 0):
+			target = AppSourceVoxt
+		}
+		apps[target] = mergeAppStats(apps[target], stats)
+	}
+	for key, stats := range apps {
+		if !stats.HasActivity() {
+			delete(apps, key)
+			changed = true
+		}
+	}
+	return changed
 }
 
 // cleanupAppBuckets reclassifies legacy unattributed keys ("未知应用", "未命名应用", "")
 // into explicit source buckets without altering any totals, and prunes empty entries.
 func (s *Store) cleanupAppBuckets() bool {
-	changed := false
-	for _, key := range []string{"", "未知应用", "未命名应用"} {
-		stats, ok := s.data.Apps[key]
-		if !ok {
-			continue
-		}
-		delete(s.data.Apps, key)
-		changed = true
-		if stats.Keystrokes == 0 && stats.OutputTotal() == 0 {
-			continue
-		}
-		target := AppSourceOther
-		switch {
-		case stats.Keystrokes == 0 && stats.VoiceZh == 0 && stats.VoiceEnWords == 0 && (stats.ZhChars > 0 || stats.EnWords > 0):
-			target = AppSourceRime
-		case stats.Keystrokes == 0 && stats.ZhChars == 0 && stats.EnWords == 0 && (stats.VoiceZh > 0 || stats.VoiceEnWords > 0):
-			target = AppSourceVoxt
-		}
-		s.data.Apps[target] = mergeAppStats(s.data.Apps[target], stats)
-	}
-	for key, stats := range s.data.Apps {
-		if stats.Keystrokes == 0 && stats.OutputTotal() == 0 {
-			delete(s.data.Apps, key)
+	changed := cleanupAppMap(s.data.Apps)
+	for date, day := range s.data.Days {
+		if cleanupAppMap(day.Apps) {
+			s.data.Days[date] = day
 			changed = true
 		}
 	}
@@ -309,8 +353,14 @@ func (s *Store) AddKeystroke(at time.Time, app string) error {
 	app = normalizeAppName(app, AppSourceOther)
 	s.mu.Lock()
 	d := s.data.Days[date]
+	if d.Apps == nil {
+		d.Apps = map[string]AppStats{}
+	}
 	d.Keystrokes++
 	d.Hours[h].Keystrokes++
+	da := d.Apps[app]
+	da.Keystrokes++
+	d.Apps[app] = da
 	s.data.Days[date] = d
 	a := s.data.Apps[app]
 	a.Keystrokes++
@@ -320,18 +370,27 @@ func (s *Store) AddKeystroke(at time.Time, app string) error {
 	return nil
 }
 func (s *Store) AddShortcut(at time.Time, app, shortcut string) error {
-	_ = app
 	date, h := dateHour(at)
+	app = normalizeAppName(app, AppSourceOther)
 	s.mu.Lock()
 	d := s.data.Days[date]
 	if d.ShortcutCounts == nil {
 		d.ShortcutCounts = map[string]int{}
 	}
+	if d.Apps == nil {
+		d.Apps = map[string]AppStats{}
+	}
 	d.Shortcuts++
 	d.Hours[h].Shortcuts++
 	d.ShortcutCounts[shortcut]++
+	da := d.Apps[app]
+	da.Shortcuts++
+	d.Apps[app] = da
 	s.data.Days[date] = d
 	s.data.Shortcuts[shortcut]++
+	a := s.data.Apps[app]
+	a.Shortcuts++
+	s.data.Apps[app] = a
 	s.markDirtyLocked()
 	s.mu.Unlock()
 	return nil
@@ -341,10 +400,17 @@ func (s *Store) AddRimeCommit(at time.Time, app string, zh, enWords, enChars int
 	app = normalizeAppName(app, AppSourceRime)
 	s.mu.Lock()
 	d := s.data.Days[date]
+	if d.Apps == nil {
+		d.Apps = map[string]AppStats{}
+	}
 	d.RimeZh += zh
 	d.KeyEnWords += enWords
 	d.Hours[h].RimeZh += zh
 	d.Hours[h].KeyEnWords += enWords
+	da := d.Apps[app]
+	da.ZhChars += zh
+	da.EnWords += enWords
+	d.Apps[app] = da
 	s.data.Days[date] = d
 	a := s.data.Apps[app]
 	a.ZhChars += zh
@@ -356,6 +422,30 @@ func (s *Store) AddRimeCommit(at time.Time, app string, zh, enWords, enChars int
 }
 func (s *Store) AddDirectCJK(at time.Time, app string, count int) error {
 	return s.AddRimeCommit(at, app, count, 0, 0)
+}
+func (s *Store) AddKeyboardEnglish(at time.Time, app string, enWords int) error {
+	if enWords <= 0 {
+		return nil
+	}
+	date, h := dateHour(at)
+	app = normalizeAppName(app, AppSourceOther)
+	s.mu.Lock()
+	d := s.data.Days[date]
+	if d.Apps == nil {
+		d.Apps = map[string]AppStats{}
+	}
+	d.KeyEnWords += enWords
+	d.Hours[h].KeyEnWords += enWords
+	da := d.Apps[app]
+	da.EnWords += enWords
+	d.Apps[app] = da
+	s.data.Days[date] = d
+	a := s.data.Apps[app]
+	a.EnWords += enWords
+	s.data.Apps[app] = a
+	s.markDirtyLocked()
+	s.mu.Unlock()
+	return nil
 }
 func (s *Store) AddVoice(id string, at time.Time, app string, chars int, audioMS int64) (bool, error) {
 	return s.AddVoiceCounts(id, at, app, TextCounts{ZhChars: chars}, audioMS)
@@ -370,41 +460,123 @@ func (s *Store) AddVoiceCounts(id string, at time.Time, app string, counts TextC
 	s.data.VoxtIDs[id] = true
 	date, h := dateHour(at)
 	d := s.data.Days[date]
+	if d.Apps == nil {
+		d.Apps = map[string]AppStats{}
+	}
 	d.VoiceZh += counts.ZhChars
 	d.VoiceEnWords += counts.EnWords
 	d.AudioMS += audioMS
 	d.Hours[h].VoiceZh += counts.ZhChars
 	d.Hours[h].VoiceEnWords += counts.EnWords
 	d.Hours[h].AudioMS += audioMS
+	da := d.Apps[app]
+	da.VoiceZh += counts.ZhChars
+	da.VoiceEnWords += counts.EnWords
+	da.AudioMS += audioMS
+	d.Apps[app] = da
 	s.data.Days[date] = d
 	a := s.data.Apps[app]
 	a.VoiceZh += counts.ZhChars
 	a.VoiceEnWords += counts.EnWords
+	a.AudioMS += audioMS
 	s.data.Apps[app] = a
 	s.markDirtyLocked()
 	s.mu.Unlock()
 	return true, nil
 }
 
+// NeedsVoiceAppBackfill reports whether legacy synced Voxt records have not yet
+// been attributed into per-day DayStats.Apps and AppStats.AudioMS.
+func (s *Store) NeedsVoiceAppBackfill() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return !s.data.VoiceAppsBackfilled && len(s.data.VoxtIDs) > 0
+}
+
+// HasVoxtID reports whether a Voxt record ID has already been counted in totals.
+func (s *Store) HasVoxtID(id string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.data.VoxtIDs[id]
+}
+
+// ApplyVoiceAppBackfill populates per-day voice app attributions and per-app
+// voice audio durations from previously synced Voxt rows without altering any
+// day or global totals.
+func (s *Store) ApplyVoiceAppBackfill(dayApps map[string]map[string]AppStats, appAudio map[string]int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data.VoiceAppsBackfilled {
+		return false
+	}
+	for date, apps := range dayApps {
+		d, ok := s.data.Days[date]
+		if !ok {
+			continue
+		}
+		if d.Apps == nil {
+			d.Apps = map[string]AppStats{}
+		}
+		for rawApp, voiceStats := range apps {
+			app := normalizeAppName(rawApp, AppSourceVoxt)
+			existing := d.Apps[app]
+			if existing.VoiceZh == 0 && existing.VoiceEnWords == 0 && existing.AudioMS == 0 {
+				existing.VoiceZh = voiceStats.VoiceZh
+				existing.VoiceEnWords = voiceStats.VoiceEnWords
+				existing.AudioMS = voiceStats.AudioMS
+				d.Apps[app] = existing
+			}
+		}
+		s.data.Days[date] = d
+	}
+	for rawApp, ms := range appAudio {
+		if ms <= 0 {
+			continue
+		}
+		app := normalizeAppName(rawApp, AppSourceVoxt)
+		existing, ok := s.data.Apps[app]
+		if ok && existing.AudioMS == 0 {
+			existing.AudioMS = ms
+			s.data.Apps[app] = existing
+		}
+	}
+	s.data.VoiceAppsBackfilled = true
+	s.markDirtyLocked()
+	return true
+}
+
+func cloneDayStats(day DayStats) DayStats {
+	copyDay := day
+	if len(day.ShortcutCounts) > 0 {
+		copyDay.ShortcutCounts = make(map[string]int, len(day.ShortcutCounts))
+		for k, v := range day.ShortcutCounts {
+			copyDay.ShortcutCounts[k] = v
+		}
+	} else {
+		copyDay.ShortcutCounts = nil
+	}
+	if len(day.Apps) > 0 {
+		copyDay.Apps = make(map[string]AppStats, len(day.Apps))
+		for k, v := range day.Apps {
+			copyDay.Apps[k] = v
+		}
+	} else {
+		copyDay.Apps = nil
+	}
+	return copyDay
+}
+
 func cloneSnapshot(source Snapshot) Snapshot {
 	target := Snapshot{
-		Version:   source.Version,
-		Days:      make(map[string]DayStats, len(source.Days)),
-		Shortcuts: make(map[string]int, len(source.Shortcuts)),
-		Apps:      make(map[string]AppStats, len(source.Apps)),
-		VoxtIDs:   make(map[string]bool, len(source.VoxtIDs)),
+		Version:             source.Version,
+		Days:                make(map[string]DayStats, len(source.Days)),
+		Shortcuts:           make(map[string]int, len(source.Shortcuts)),
+		Apps:                make(map[string]AppStats, len(source.Apps)),
+		VoxtIDs:             make(map[string]bool, len(source.VoxtIDs)),
+		VoiceAppsBackfilled: source.VoiceAppsBackfilled,
 	}
 	for date, day := range source.Days {
-		copyDay := day
-		if len(day.ShortcutCounts) > 0 {
-			copyDay.ShortcutCounts = make(map[string]int, len(day.ShortcutCounts))
-			for k, v := range day.ShortcutCounts {
-				copyDay.ShortcutCounts[k] = v
-			}
-		} else {
-			copyDay.ShortcutCounts = nil
-		}
-		target.Days[date] = copyDay
+		target.Days[date] = cloneDayStats(day)
 	}
 	for k, v := range source.Shortcuts {
 		target.Shortcuts[k] = v
@@ -418,21 +590,21 @@ func cloneSnapshot(source Snapshot) Snapshot {
 	return target
 }
 
-// ViewSnapshot returns a lightweight snapshot for dashboard rendering, omitting
-// internal Voxt dedup IDs and per-day shortcut maps that the dashboard does not read.
+// ViewSnapshot returns a lightweight snapshot for dashboard rendering, preserving
+// per-day apps and per-day shortcut maps while omitting internal Voxt dedup IDs.
 func (s *Store) ViewSnapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	src := s.data
 	target := Snapshot{
-		Version:   src.Version,
-		Days:      make(map[string]DayStats, len(src.Days)),
-		Shortcuts: make(map[string]int, len(src.Shortcuts)),
-		Apps:      make(map[string]AppStats, len(src.Apps)),
+		Version:             src.Version,
+		Days:                make(map[string]DayStats, len(src.Days)),
+		Shortcuts:           make(map[string]int, len(src.Shortcuts)),
+		Apps:                make(map[string]AppStats, len(src.Apps)),
+		VoiceAppsBackfilled: src.VoiceAppsBackfilled,
 	}
 	for date, day := range src.Days {
-		day.ShortcutCounts = nil
-		target.Days[date] = day
+		target.Days[date] = cloneDayStats(day)
 	}
 	for k, v := range src.Shortcuts {
 		target.Shortcuts[k] = v
@@ -451,6 +623,7 @@ type DaySummary struct {
 	EnWordsTotal int
 	Keystrokes   int
 	Shortcuts    int
+	AudioMS      int64
 }
 
 // TodaySummary reads one day's integer totals under RLock without cloning the
@@ -467,6 +640,7 @@ func (s *Store) TodaySummary(date string) DaySummary {
 		EnWordsTotal: en,
 		Keystrokes:   day.Keystrokes,
 		Shortcuts:    day.Shortcuts,
+		AudioMS:      day.AudioMS,
 	}
 }
 
@@ -536,6 +710,7 @@ func (s *Store) DayComparison(date string) (DayStats, DayStats) {
 	defer s.mu.RUnlock()
 	today := s.data.Days[date]
 	today.ShortcutCounts = nil
+	today.Apps = nil
 	at, e := time.ParseInLocation("2006-01-02", date, time.Local)
 	if e != nil {
 		return today, DayStats{}
@@ -546,6 +721,7 @@ func (s *Store) DayComparison(date string) (DayStats, DayStats) {
 	fillDateKey(&buf, y, m, d)
 	yesterday := s.data.Days[string(buf[:])]
 	yesterday.ShortcutCounts = nil
+	yesterday.Apps = nil
 	return today, yesterday
 }
 func (s *Store) Path() string { return s.path }

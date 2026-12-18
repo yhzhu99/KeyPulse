@@ -203,3 +203,43 @@ func TestRimeChineseCommitZeroEnglishWordsAndResetWords(t *testing.T) {
 		t.Fatalf("unexpected delayed English word after ResetWords: %+v", sink.words)
 	}
 }
+
+func TestAuxKeysNeverClearPermissionAndStaleRimeActivityDetectsBrokenTap(t *testing.T) {
+	sink := &recordingSink{}
+	c := New(sink)
+	if !c.PermissionRequired() {
+		t.Fatal("new collector should start with PermissionRequired=true")
+	}
+	// Media and modifier keys must never clear a pending permission warning.
+	c.handleAuxKey(3, "媒体键", "Editor")
+	c.handleAuxKey(2, "修饰键", "Editor")
+	if !c.PermissionRequired() {
+		t.Fatal("handleAuxKey falsely cleared PermissionRequired")
+	}
+
+	// Simulate preflight clearing permission while tap silently drops keydowns.
+	c.permission.Store(false)
+	if c.PermissionRequired() || c.StalePermission() {
+		t.Fatal("expected clear permission state before Rime activity")
+	}
+	c.MarkRimeActivity()
+	if c.StalePermission() {
+		t.Fatal("single Rime commit should not trigger stale permission yet")
+	}
+	c.MarkRimeActivity()
+	if !c.StalePermission() || !c.PermissionRequired() {
+		t.Fatalf("two live Rime commits with zero keydowns must trigger stale permission: stale=%v perm=%v", c.StalePermission(), c.PermissionRequired())
+	}
+
+	// A real keydown event proves Input Monitoring works and clears stale state.
+	c.handleKeyDown(0, 0, false, false, false, false, true, 1, 1, 0, "A", "Editor")
+	if c.StalePermission() || c.PermissionRequired() {
+		t.Fatalf("real keydown did not clear permission state: stale=%v perm=%v", c.StalePermission(), c.PermissionRequired())
+	}
+	// Further Rime commits after keydown observed must never re-trigger stale state.
+	c.MarkRimeActivity()
+	c.MarkRimeActivity()
+	if c.StalePermission() || c.PermissionRequired() {
+		t.Fatal("Rime activity re-triggered stale permission after real keydown")
+	}
+}

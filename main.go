@@ -158,6 +158,9 @@ func main() {
 	application.watcher = rime.NewWatcher("", func(at time.Time, app string, zh, enWords, enChars int) {
 		if application.collector != nil {
 			application.collector.ResetWords()
+			if time.Since(at) <= 15*time.Second && time.Since(at) >= -5*time.Second {
+				application.collector.MarkRimeActivity()
+			}
 		}
 		if !application.dashboard.IsPaused() {
 			_ = statistics.AddRimeCommit(at, app, zh, enWords, enChars)
@@ -187,6 +190,9 @@ func main() {
 	}
 	application.dashboard.VoxtStatus = application.voxtStatus
 	application.dashboard.KeyboardStatus = func() string {
+		if application.collector.StalePermission() {
+			return "需重授"
+		}
 		if application.collector.PermissionRequired() {
 			return "待授权"
 		}
@@ -250,7 +256,7 @@ func (sink eventSink) Keyboard(event collector.KeyEvent) {
 		_ = sink.statistics.AddDirectCJK(time.Now(), event.App, event.ZhChars)
 	}
 	if event.EnWords > 0 {
-		_ = sink.statistics.AddRimeCommit(time.Now(), event.App, 0, event.EnWords, event.EnChars)
+		_ = sink.statistics.AddKeyboardEnglish(time.Now(), event.App, event.EnWords)
 	}
 	if sink.refresh != nil {
 		sink.refresh()
@@ -261,7 +267,7 @@ func (sink eventSink) WordCounts(app string, counts collector.WordCounts) {
 	if sink.dashboard.IsPaused() || counts.EnWords == 0 {
 		return
 	}
-	_ = sink.statistics.AddRimeCommit(time.Now(), app, 0, counts.EnWords, counts.EnChars)
+	_ = sink.statistics.AddKeyboardEnglish(time.Now(), app, counts.EnWords)
 	if sink.refresh != nil {
 		sink.refresh()
 	}
@@ -470,11 +476,15 @@ func (application *runtimeApp) performRefresh() {
 	}
 	if tray != nil {
 		today := application.statistics.TodaySummary(todayDate)
+		permRequired := application.dashboard.PermissionRequired()
 		title := ""
 		if application.showTitle.Load() {
-			title = trayTitle(today.OutputTotal)
+			title = trayDisplayTitle(today.OutputTotal, permRequired)
 		}
 		tip := fmt.Sprintf("今日产出 %d 字词 · 中文 %d · 英文 %d · 击键 %d", today.OutputTotal, today.ZhTotal, today.EnWordsTotal, today.Keystrokes)
+		if permRequired {
+			tip = "需重新授权「输入监控」，物理击键与英文统计暂停 · " + tip
+		}
 		if title != application.lastTrayTitle {
 			application.lastTrayTitle = title
 			tray.SetTitle(title)
@@ -511,6 +521,24 @@ func (application *runtimeApp) ready() {
 	})
 	application.refresh(true)
 	go application.voxtFallbackLoop()
+	go application.midnightLoop()
+}
+
+func (application *runtimeApp) midnightLoop() {
+	for {
+		now := time.Now().Local()
+		nextMidnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 1, 0, time.Local)
+		timer := time.NewTimer(time.Until(nextMidnight))
+		select {
+		case <-timer.C:
+			if !application.quitting.Load() {
+				application.refresh(true)
+			}
+		case <-application.stopPoll:
+			timer.Stop()
+			return
+		}
+	}
 }
 
 func (application *runtimeApp) ensureDashboardWindow() *mygo.Window {
@@ -727,6 +755,14 @@ func trayTitle(output int) string {
 		return fmt.Sprintf(" %.1fk", float64(output)/1000)
 	}
 	return fmt.Sprintf(" %d字词", output)
+}
+
+func trayDisplayTitle(output int, permissionRequired bool) string {
+	base := trayTitle(output)
+	if permissionRequired {
+		return base + " · 待授权"
+	}
+	return base
 }
 
 func trayIcon() []byte {

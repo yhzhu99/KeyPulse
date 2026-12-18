@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/yhzhu99/KeyPulse/internal/store"
 )
@@ -81,5 +82,80 @@ INSERT INTO history VALUES
 	}
 	if _, bad := snap.Apps["未知应用"]; bad {
 		t.Fatalf("unexpected 未知应用 bucket: %+v", snap.Apps)
+	}
+}
+
+func TestSyncBackfillsLegacyPerDayVoiceAppsWithoutDoubleCounting(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("SQLite bridge is macOS-specific")
+	}
+	p := filepath.Join(t.TempDir(), "v3.db")
+	// 1700000000000 ms -> local date for row 1, +86400000 -> next day for row 2
+	fixture := `CREATE TABLE history (id TEXT, created_at INTEGER, app_name TEXT, app_bundle TEXT, result TEXT, raw_text TEXT, audio_ms INTEGER, status TEXT);
+INSERT INTO history VALUES
+  ('old-1', 1700000000000, 'Rex', 'com.superlogical.rex', '你好 world', '', 1500, 'done'),
+  ('old-2', 1700086400000, 'WeChat', 'com.tencent.xinWeChat', '测试', '', 900, 'done');`
+	if output, err := exec.Command("sqlite3", p, fixture).CombinedOutput(); err != nil {
+		t.Fatalf("create fixture: %v: %s", err, output)
+	}
+
+	// Write a legacy v2 stats.json where old-1 and old-2 were already synced before DayStats.Apps existed.
+	statsPath := filepath.Join(t.TempDir(), "stats.json")
+	d1 := time.UnixMilli(1700000000000).Local().Format("2006-01-02")
+	d2 := time.UnixMilli(1700086400000).Local().Format("2006-01-02")
+	legacyJSON := `{
+  "version": 2,
+  "days": {
+    "` + d1 + `": {"voice_zh": 2, "voice_en_words": 1, "audio_ms": 1500},
+    "` + d2 + `": {"voice_zh": 2, "voice_en_words": 0, "audio_ms": 900}
+  },
+  "shortcuts": {},
+  "apps": {
+    "Rex": {"voice_zh": 2, "voice_en_words": 1},
+    "WeChat": {"voice_zh": 2, "voice_en_words": 0}
+  },
+  "voxt_ids": {"old-1": true, "old-2": true}
+}`
+	if err := os.WriteFile(statsPath, []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.New(statsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.NeedsVoiceAppBackfill() {
+		t.Fatal("legacy stats should require voice app backfill")
+	}
+	res, err := New(p).Sync(context.Background(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 0 {
+		t.Fatalf("backfill must not double-count existing rows: added=%d", res.Added)
+	}
+	if s.NeedsVoiceAppBackfill() {
+		t.Fatal("backfill flag should be marked complete")
+	}
+	snap := s.Snapshot()
+	if snap.Apps["Rex"].VoiceZh != 2 || snap.Apps["Rex"].AudioMS != 1500 {
+		t.Fatalf("global Rex backfill mismatch: %+v", snap.Apps["Rex"])
+	}
+	if snap.Apps["WeChat"].VoiceZh != 2 || snap.Apps["WeChat"].AudioMS != 900 {
+		t.Fatalf("global WeChat backfill mismatch: %+v", snap.Apps["WeChat"])
+	}
+	// Check total voice across days remained unchanged.
+	totalVoice := 0
+	foundPerDayApp := false
+	for _, day := range snap.Days {
+		totalVoice += day.VoiceTotal()
+		if day.Apps["Rex"].VoiceZh == 2 && day.Apps["Rex"].AudioMS == 1500 {
+			foundPerDayApp = true
+		}
+	}
+	if totalVoice != 5 {
+		t.Fatalf("totalVoice = %d, want 5 (no double counting)", totalVoice)
+	}
+	if !foundPerDayApp {
+		t.Fatalf("expected backfilled per-day Rex app stats in days: %+v", snap.Days)
 	}
 }

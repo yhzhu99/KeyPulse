@@ -12,6 +12,7 @@ extern bool CGRequestListenEventAccess(void) __attribute__((weak_import));
 
 static CFMachPortRef kp_tap;
 static CFRunLoopSourceRef kp_source;
+static CFRunLoopTimerRef kp_perm_timer;
 static CFRunLoopRef kp_run_loop;
 static volatile bool kp_stopping;
 static uint64_t kp_previous_modifier_flags = 0;
@@ -130,6 +131,7 @@ static void kp_install_main_observers(void) {
                     usingBlock:^(NSNotification *note) {
                         NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
                         kp_refresh_app_on_main(app);
+                        kp_refresh_ime_on_main();
                     }];
 
         kp_ime_observer = [[NSDistributedNotificationCenter defaultCenter]
@@ -331,8 +333,41 @@ static CGEventRef kp_event_callback(CGEventTapProxy proxy, CGEventType type, CGE
     }
 }
 
+static void kp_teardown_tap(void) {
+    if (kp_perm_timer != NULL) {
+        CFRunLoopTimerInvalidate(kp_perm_timer);
+        CFRelease(kp_perm_timer);
+        kp_perm_timer = NULL;
+    }
+    if (kp_source != NULL && kp_run_loop != NULL) {
+        CFRunLoopRemoveSource(kp_run_loop, kp_source, kCFRunLoopCommonModes);
+    }
+    if (kp_source != NULL) {
+        CFRelease(kp_source);
+        kp_source = NULL;
+    }
+    if (kp_tap != NULL) {
+        CGEventTapEnable(kp_tap, false);
+        CFRelease(kp_tap);
+        kp_tap = NULL;
+    }
+}
+
+static void kp_perm_timer_callback(CFRunLoopTimerRef timer, void *info) {
+    (void)timer;
+    (void)info;
+    if (kp_stopping) return;
+    if (!kp_preflight_listen_event_access()) {
+        kpGoPermission(1);
+        if (kp_run_loop != NULL) CFRunLoopStop(kp_run_loop);
+    }
+}
+
 static bool kp_install_tap(void) {
     @autoreleasepool {
+        if (!kp_preflight_listen_event_access()) {
+            return false;
+        }
         if (kp_tap != NULL) return true;
         CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) |
                            CGEventMaskBit(kCGEventFlagsChanged) |
@@ -345,6 +380,13 @@ static bool kp_install_tap(void) {
         kp_source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, kp_tap, 0);
         kp_run_loop = CFRunLoopGetCurrent();
         CFRunLoopAddSource(kp_run_loop, kp_source, kCFRunLoopCommonModes);
+        kp_perm_timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
+                                             CFAbsoluteTimeGetCurrent() + 5.0,
+                                             5.0, 0, 0,
+                                             kp_perm_timer_callback, NULL);
+        if (kp_perm_timer != NULL) {
+            CFRunLoopAddTimer(kp_run_loop, kp_perm_timer, kCFRunLoopCommonModes);
+        }
         CGEventTapEnable(kp_tap, true);
         kpGoPermission(0);
         return true;
@@ -361,30 +403,23 @@ void kp_collector_run(void) {
         }
         while (!kp_stopping) {
             @autoreleasepool {
-                        if (!kp_install_tap()) {
+                if (!kp_preflight_listen_event_access() || !kp_install_tap()) {
                     kpGoPermission(1);
                     [NSThread sleepForTimeInterval:2.0];
                     continue;
                 }
                 CFRunLoopRun();
+                kp_teardown_tap();
             }
         }
+        kp_run_loop = NULL;
     }
 }
 
 void kp_collector_stop(void) {
     kp_stopping = true;
     if (kp_run_loop != NULL) CFRunLoopStop(kp_run_loop);
-    if (kp_source != NULL) {
-        CFRunLoopRemoveSource(kp_run_loop, kp_source, kCFRunLoopCommonModes);
-        CFRelease(kp_source);
-        kp_source = NULL;
-    }
-    if (kp_tap != NULL) {
-        CGEventTapEnable(kp_tap, false);
-        CFRelease(kp_tap);
-        kp_tap = NULL;
-    }
+    kp_teardown_tap();
 }
 
 bool kp_is_secure_event_input_enabled(void) { return IsSecureEventInputEnabled(); }

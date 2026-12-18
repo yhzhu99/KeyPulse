@@ -22,6 +22,9 @@ type PopoverView struct {
 	OnQuit          func()
 	ShowTitle       func() bool
 	SetShowTitle    func(bool)
+
+	miniRect  ui.Rect
+	hoverHour int
 }
 
 func (p *PopoverView) View(c *ui.Context) {
@@ -31,13 +34,16 @@ func (p *PopoverView) View(c *ui.Context) {
 	today, yesterday := p.Store.DayComparison(key)
 	shortcut, count := p.Store.MostUsedShortcut(key)
 	streak := p.Store.Streak(now)
+	kbStatus := resolveStatus(p.KeyboardStatus)
+	showPerm := (p.Permission != nil && p.Permission()) || kbStatus == "待授权" || kbStatus == "需重授"
+
 	ui.Column(c).Fill().Padding(14).Gap(9).Background(palette.surface).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 			ui.Text(c, "KeyPulse").FontSize(17).FontWeight(600).LetterSpacing(-0.2).TextColor(palette.ink).SingleLine()
 			ui.Spacer(c)
-			popoverStatus(c, "键盘", p.KeyboardStatus)
-			popoverStatus(c, "Rime", p.RimeStatus)
-			popoverStatus(c, "Voxt", p.VoxtStatus)
+			popoverStatus(c, "键盘", kbStatus)
+			popoverStatus(c, "Rime", resolveStatus(p.RimeStatus))
+			popoverStatus(c, "Voxt", resolveStatus(p.VoxtStatus))
 		})
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
 			p.metricCard(c, "今日中文", formatNumber(today.ZhTotal())+" 字", fmt.Sprintf("Rime %s · 语音 %s", formatNumber(today.RimeZh), formatNumber(today.VoiceZh)))
@@ -48,20 +54,40 @@ func (p *PopoverView) View(c *ui.Context) {
 			best := "暂无记录"
 			if shortcut != "" {
 				best = fmt.Sprintf("最常用 %s · %s", shortcut, formatNumber(count))
+			} else if today.AudioMS > 0 {
+				best = "今日语音 " + formatAudioDuration(today.AudioMS)
 			}
 			p.metricCard(c, "快捷键", formatNumber(today.Shortcuts)+" 次", best)
 		})
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 				ui.Text(c, "今日活跃").FontSize(11).FontWeight(600).TextColor(palette.ink).SingleLine()
-				ui.Spacer(c)
-				ui.Text(c, fmt.Sprintf("连续活跃 %s 天", formatNumber(streak))).FontSize(10.5).FontFeatures("tnum").TextColor(palette.muted).SingleLine()
+				if p.hoverHour >= 1 && p.hoverHour <= 24 {
+					h := p.hoverHour - 1
+					st := today.Hours[h]
+					detail := fmt.Sprintf("%02d:00 · 中%s 英%s · 键%s", h, formatNumber(st.ZhTotal()), formatNumber(st.EnWordsTotal()), formatNumber(st.Keystrokes))
+					if st.AudioMS > 0 {
+						detail += " · 语" + formatAudioDuration(st.AudioMS)
+					}
+					ui.Spacer(c)
+					ui.Text(c, detail).FontSize(10).FontFeatures("tnum").TextColor(palette.accent).SingleLine().Ellipsis("…")
+				} else {
+					if today.AudioMS > 0 {
+						ui.Text(c, "语音 "+formatAudioDuration(today.AudioMS)).FontSize(10).FontFeatures("tnum").TextColor(palette.muted).SingleLine()
+					}
+					ui.Spacer(c)
+					ui.Text(c, fmt.Sprintf("连续活跃 %s 天", formatNumber(streak))).FontSize(10.5).FontFeatures("tnum").TextColor(palette.muted).SingleLine()
+				}
 			})
 			p.miniHours(c, today)
 		})
-		if p.Permission != nil && p.Permission() {
+		if showPerm {
+			warnMsg := "需要输入监控权限"
+			if kbStatus == "需重授" {
+				warnMsg = "更新后输入监控失效，请重勾并重启"
+			}
 			ui.Row(c).FillWidth().Padding(7, 9).Gap(6).AlignItems(ui.Center).Background(palette.warnBg).Border(1, palette.warnBorder).Radius(7).Children(func() {
-				ui.Text(c, "需要输入监控权限").Grow(1).MinWidth(0).FontSize(10.5).TextColor(palette.warnText).SingleLine()
+				ui.Text(c, warnMsg).Grow(1).MinWidth(0).FontSize(10.5).TextColor(palette.warnText).SingleLine().Ellipsis("…")
 				if ui.Button(c, "打开设置").Padding(3, 7).Clicked() && p.OpenPermissions != nil {
 					p.OpenPermissions()
 				}
@@ -99,8 +125,7 @@ func (p *PopoverView) View(c *ui.Context) {
 	})
 }
 
-func popoverStatus(c *ui.Context, name string, status func() string) {
-	value := resolveStatus(status)
+func popoverStatus(c *ui.Context, name, value string) {
 	ui.Row(c).AlignItems(ui.Center).Gap(3.5).Padding(2.5, 6).Radius(999).Background(palette.subtleBg).Border(1, palette.border).Shrink(0).Children(func() {
 		ui.Box(c).Size(5, 5).Radius(2.5).Background(statusDotColor(value))
 		ui.Text(c, name).FontSize(9.5).TextColor(palette.secondary).SingleLine()
@@ -122,28 +147,70 @@ func (p *PopoverView) miniHours(c *ui.Context, day store.DayStats) {
 			peak = h.OutputTotal()
 		}
 	}
-	ui.Box(c).FillWidth().Height(36).Draw(func(painter *ui.Painter, r ui.Rect) {
-		if r.W <= 0 || r.H <= 0 {
-			return
-		}
-		const gap = float32(2)
-		barW := (r.W - 23*gap) / 24
-		if barW < 2 {
-			barW = 2
-		}
-		ramp := heatRamps["写作产出"]
-		for hour, h := range day.Hours {
-			x := r.X + float32(hour)*(barW+gap)
-			v := h.OutputTotal()
-			if v == 0 {
-				painter.Fill(ui.Rect{X: x, Y: r.Y + r.H - 2, W: barW, H: 2}, palette.track, 1)
-				continue
+	box := ui.Box(c).
+		Key("popover-mini-hours").
+		FillWidth().
+		Height(36).
+		HandleInput(func(ev ui.InputEvent) bool {
+			if ev.Kind != ui.InputPointerMove {
+				return false
 			}
-			bh := float32(v) / float32(peak) * (r.H - 4)
-			if bh < 3 {
-				bh = 3
+			next := 0
+			if p.miniRect.W > 0 && ev.X >= 0 && ev.X < p.miniRect.W && ev.Y >= 0 && ev.Y < p.miniRect.H {
+				idx := int(ev.X / (p.miniRect.W / 24))
+				if idx >= 0 && idx < 24 {
+					next = idx + 1
+				}
 			}
-			painter.Fill(ui.Rect{X: x, Y: r.Y + r.H - bh, W: barW, H: bh}, ramp[scaledDayLevel(v, peak)], 1.5)
-		}
-	})
+			if next != p.hoverHour {
+				p.hoverHour = next
+				return true
+			}
+			return false
+		}).
+		Draw(func(painter *ui.Painter, r ui.Rect) {
+			p.miniRect = r
+			if r.W <= 0 || r.H <= 0 {
+				return
+			}
+			const gap = float32(2)
+			barW := (r.W - 23*gap) / 24
+			if barW < 2 {
+				barW = 2
+			}
+			for hour, h := range day.Hours {
+				x := r.X + float32(hour)*(barW+gap)
+				if p.hoverHour == hour+1 {
+					painter.Fill(ui.Rect{X: x - 1, Y: r.Y, W: barW + 2, H: r.H}, ui.RGBA(37, 99, 235, 0.10), 2)
+				}
+				v := h.OutputTotal()
+				if v == 0 {
+					if h.Keystrokes > 0 || h.Shortcuts > 0 {
+						painter.Fill(ui.Rect{X: x, Y: r.Y + r.H - 3, W: barW, H: 3}, ui.RGB(148, 163, 184), 1.5)
+					} else {
+						painter.Fill(ui.Rect{X: x, Y: r.Y + r.H - 2, W: barW, H: 2}, palette.track, 1)
+					}
+					continue
+				}
+				bh := float32(v) / float32(peak) * (r.H - 4)
+				if bh < 3 {
+					bh = 3
+				}
+				kv := h.RimeZh + h.KeyEnWords
+				vv := h.VoiceTotal()
+				switch {
+				case kv > 0 && vv > 0:
+					kh := max(2, bh*float32(kv)/float32(v))
+					painter.Fill(ui.Rect{X: x, Y: r.Y + r.H - bh, W: barW, H: bh}, palette.voiceBar, 1.5)
+					painter.Fill(ui.Rect{X: x, Y: r.Y + r.H - kh, W: barW, H: kh}, palette.accent, 1.5)
+				case vv > 0:
+					painter.Fill(ui.Rect{X: x, Y: r.Y + r.H - bh, W: barW, H: bh}, palette.voiceBar, 1.5)
+				default:
+					painter.Fill(ui.Rect{X: x, Y: r.Y + r.H - bh, W: barW, H: bh}, palette.accent, 1.5)
+				}
+			}
+		})
+	if !box.Hovered() {
+		p.hoverHour = 0
+	}
 }
