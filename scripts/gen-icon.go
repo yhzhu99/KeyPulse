@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"image"
 	"image/color"
-	"image/draw"
 	"image/png"
 	"math"
 	"os"
@@ -12,37 +11,37 @@ import (
 )
 
 func main() {
-	const size = 512
+	const size = 1024
 	canvas := image.NewNRGBA(image.Rect(0, 0, size, size))
-	background := color.NRGBA{R: 31, G: 42, B: 68, A: 255}
-	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{C: background}, image.Point{}, draw.Src)
-	fillRounded(canvas, image.Rect(55, 55, 457, 457), 86, color.NRGBA{R: 73, G: 184, B: 142, A: 255})
-	fillRounded(canvas, image.Rect(126, 144, 386, 350), 34, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
-	for x := 158; x < 355; x += 42 {
-		fillRounded(canvas, image.Rect(x, 185, x+22, 207), 8, background)
-	}
-	wave := color.NRGBA{R: 31, G: 42, B: 68, A: 255}
-	for x := 155; x < 360; x++ {
-		y := 278 + int(35*math.Sin(float64(x-155)/18))
-		for delta := -4; delta <= 4; delta++ {
-			if y+delta >= 0 && y+delta < size {
-				canvas.SetNRGBA(x, y+delta, wave)
-			}
-		}
-	}
-	writePNG(filepath.Join("resources", "icon.png"), canvas)
 
-	tray := image.NewNRGBA(image.Rect(0, 0, 32, 32))
-	ink := color.NRGBA{A: 255}
-	draw.Draw(tray, image.Rect(5, 4, 27, 7), &image.Uniform{C: ink}, image.Point{}, draw.Src)
-	draw.Draw(tray, image.Rect(5, 25, 27, 28), &image.Uniform{C: ink}, image.Point{}, draw.Src)
-	draw.Draw(tray, image.Rect(5, 7, 8, 25), &image.Uniform{C: ink}, image.Point{}, draw.Src)
-	draw.Draw(tray, image.Rect(24, 7, 27, 25), &image.Uniform{C: ink}, image.Point{}, draw.Src)
-	for x := 10; x < 23; x++ {
-		y := 16 + int(4*float64(x-10)/13)
-		draw.Draw(tray, image.Rect(x, y, x+2, y+2), &image.Uniform{C: ink}, image.Point{}, draw.Src)
+	// Apple-style full-bleed rounded-square emerald gradient (no opaque dark outer frame).
+	// Matches macOS App Icon squircle geometry with transparent corners.
+	topLeft := [3]float64{56, 204, 148}     // #38CC94
+	bottomRight := [3]float64{22, 138, 97} // #168A61
+	fillRoundedGradient(canvas, 0, 0, size, size, 228, topLeft, bottomRight)
+
+	// Subtle soft drop shadow beneath the central white keyboard card.
+	fillRoundedAA(canvas, 178, 254, 846, 796, 92, color.NRGBA{R: 12, G: 78, B: 56, A: 48})
+
+	// Clean white rounded keyboard/monitor card.
+	fillRoundedAA(canvas, 178, 238, 846, 780, 92, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+
+	// Five calm keycap dots across the upper row.
+	ink := color.NRGBA{R: 28, G: 40, B: 64, A: 255}
+	const (
+		dotRadius = 32.0
+		dotY      = 378.0
+		dotStart  = 312.0
+		dotStep   = 100.0
+	)
+	for i := 0; i < 5; i++ {
+		fillCircleAA(canvas, dotStart+float64(i)*dotStep, dotY, dotRadius, ink)
 	}
-	writePNG(filepath.Join("resources", "tray-template.png"), tray)
+
+	// Smooth antialiased rhythm/pulse wave in the lower half of the card.
+	drawSmoothWave(canvas, 282, 742, 594, 82, 22, ink)
+
+	writePNG(filepath.Join("resources", "icon.png"), canvas)
 }
 
 func writePNG(path string, source image.Image) {
@@ -58,30 +57,147 @@ func writePNG(path string, source image.Image) {
 	}
 }
 
-func fillRounded(target *image.NRGBA, rectangle image.Rectangle, radius int, fill color.NRGBA) {
-	for y := rectangle.Min.Y; y < rectangle.Max.Y; y++ {
-		for x := rectangle.Min.X; x < rectangle.Max.X; x++ {
-			centerX := min(max(x, rectangle.Min.X+radius), rectangle.Max.X-radius-1)
-			centerY := min(max(y, rectangle.Min.Y+radius), rectangle.Max.Y-radius-1)
-			deltaX := x - centerX
-			deltaY := y - centerY
-			if deltaX*deltaX+deltaY*deltaY <= radius*radius {
-				target.SetNRGBA(x, y, fill)
+func roundedRectSDF(px, py, x0, y0, x1, y1, radius float64) float64 {
+	cx := (x0 + x1) * 0.5
+	cy := (y0 + y1) * 0.5
+	hx := (x1-x0)*0.5 - radius
+	hy := (y1-y0)*0.5 - radius
+	qx := math.Abs(px-cx) - hx
+	qy := math.Abs(py-cy) - hy
+	ox := math.Max(qx, 0)
+	oy := math.Max(qy, 0)
+	return math.Hypot(ox, oy) + math.Min(math.Max(qx, qy), 0) - radius
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func blendPixel(img *image.NRGBA, x, y int, src color.NRGBA, cov float64) {
+	if cov <= 0 || x < 0 || y < 0 || x >= img.Bounds().Dx() || y >= img.Bounds().Dy() {
+		return
+	}
+	sa := (float64(src.A) / 255.0) * clamp01(cov)
+	dst := img.NRGBAAt(x, y)
+	da := float64(dst.A) / 255.0
+	outA := sa + da*(1-sa)
+	if outA <= 0 {
+		return
+	}
+	r := (float64(src.R)*sa + float64(dst.R)*da*(1-sa)) / outA
+	g := (float64(src.G)*sa + float64(dst.G)*da*(1-sa)) / outA
+	b := (float64(src.B)*sa + float64(dst.B)*da*(1-sa)) / outA
+	img.SetNRGBA(x, y, color.NRGBA{
+		R: uint8(math.Round(r)),
+		G: uint8(math.Round(g)),
+		B: uint8(math.Round(b)),
+		A: uint8(math.Round(outA * 255.0)),
+	})
+}
+
+func fillRoundedGradient(img *image.NRGBA, x0, y0, x1, y1, radius float64, c0, c1 [3]float64) {
+	w := x1 - x0
+	h := y1 - y0
+	for y := int(y0); y < int(y1); y++ {
+		py := float64(y) + 0.5
+		for x := int(x0); x < int(x1); x++ {
+			px := float64(x) + 0.5
+			d := roundedRectSDF(px, py, x0, y0, x1, y1, radius)
+			cov := clamp01(0.5 - d)
+			if cov <= 0 {
+				continue
+			}
+			t := clamp01(((px-x0)/w + (py-y0)/h) * 0.5)
+			c := color.NRGBA{
+				R: uint8(math.Round(c0[0] + (c1[0]-c0[0])*t)),
+				G: uint8(math.Round(c0[1] + (c1[1]-c0[1])*t)),
+				B: uint8(math.Round(c0[2] + (c1[2]-c0[2])*t)),
+				A: 255,
+			}
+			blendPixel(img, x, y, c, cov)
+		}
+	}
+}
+
+func fillRoundedAA(img *image.NRGBA, x0, y0, x1, y1, radius float64, fill color.NRGBA) {
+	minX := int(math.Floor(x0)) - 1
+	maxX := int(math.Ceil(x1)) + 1
+	minY := int(math.Floor(y0)) - 1
+	maxY := int(math.Ceil(y1)) + 1
+	for y := minY; y <= maxY; y++ {
+		py := float64(y) + 0.5
+		for x := minX; x <= maxX; x++ {
+			px := float64(x) + 0.5
+			d := roundedRectSDF(px, py, x0, y0, x1, y1, radius)
+			cov := clamp01(0.5 - d)
+			if cov > 0 {
+				blendPixel(img, x, y, fill, cov)
 			}
 		}
 	}
 }
 
-func min(left, right int) int {
-	if left < right {
-		return left
+func fillCircleAA(img *image.NRGBA, cx, cy, radius float64, fill color.NRGBA) {
+	minX := int(math.Floor(cx-radius)) - 2
+	maxX := int(math.Ceil(cx+radius)) + 2
+	minY := int(math.Floor(cy-radius)) - 2
+	maxY := int(math.Ceil(cy+radius)) + 2
+	for y := minY; y <= maxY; y++ {
+		py := float64(y) + 0.5
+		for x := minX; x <= maxX; x++ {
+			px := float64(x) + 0.5
+			d := math.Hypot(px-cx, py-cy) - radius
+			cov := clamp01(0.5 - d)
+			if cov > 0 {
+				blendPixel(img, x, y, fill, cov)
+			}
+		}
 	}
-	return right
 }
 
-func max(left, right int) int {
-	if left > right {
-		return left
+func drawSmoothWave(img *image.NRGBA, x0, x1, cy, amp, halfWidth float64, fill color.NRGBA) {
+	// Sample dense polyline along 1.5 cycles of sine wave and compute antialiased distance to segments.
+	const steps = 240
+	pts := make([][2]float64, steps+1)
+	span := x1 - x0
+	for i := 0; i <= steps; i++ {
+		u := float64(i) / float64(steps)
+		x := x0 + u*span
+		// Balanced wave starting mid-down, peaking cleanly at center, dipping right, finishing level.
+		angle := u * 3.0 * math.Pi
+		y := cy + amp*math.Sin(angle)
+		pts[i] = [2]float64{x, y}
 	}
-	return right
+	minX := int(math.Floor(x0-halfWidth)) - 2
+	maxX := int(math.Ceil(x1+halfWidth)) + 2
+	minY := int(math.Floor(cy-amp-halfWidth)) - 2
+	maxY := int(math.Ceil(cy+amp+halfWidth)) + 2
+	for y := minY; y <= maxY; y++ {
+		py := float64(y) + 0.5
+		for x := minX; x <= maxX; x++ {
+			px := float64(x) + 0.5
+			minDist := math.MaxFloat64
+			for i := 0; i < steps; i++ {
+				ax, ay := pts[i][0], pts[i][1]
+				bx, by := pts[i+1][0], pts[i+1][1]
+				vx, vy := bx-ax, by-ay
+				wx, wy := px-ax, py-ay
+				t := clamp01((wx*vx + wy*vy) / (vx*vx + vy*vy))
+				d := math.Hypot(px-(ax+t*vx), py-(ay+t*vy))
+				if d < minDist {
+					minDist = d
+				}
+			}
+			cov := clamp01(0.5 - (minDist - halfWidth))
+			if cov > 0 {
+				blendPixel(img, x, y, fill, cov)
+			}
+		}
+	}
 }
